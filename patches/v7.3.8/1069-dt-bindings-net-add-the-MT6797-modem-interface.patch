@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] dt-bindings: net: add the MT6797 modem interface
+
+Describe CCCI, the interface between Linux and the integrated modem: the
+CLDMA and CCIF registers, three interrupts and the shared memory.
+
+[gemini-pda-linux: no change.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ .../bindings/net/mediatek,mt6797-ccci.yaml    | 175 ++++++++++++++++++
+ 1 file changed, 175 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/net/mediatek,mt6797-ccci.yaml
+
+diff --git a/Documentation/devicetree/bindings/net/mediatek,mt6797-ccci.yaml b/Documentation/devicetree/bindings/net/mediatek,mt6797-ccci.yaml
+new file mode 100644
+index 000000000..d93221b67
+--- /dev/null
++++ b/Documentation/devicetree/bindings/net/mediatek,mt6797-ccci.yaml
+@@ -0,0 +1,175 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/net/mediatek,mt6797-ccci.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: MediaTek MT6797 CCCI integrated modem interface
++
++maintainers:
++  - George Whewell <georgerw@gmail.com>
++
++description: |
++  The MT6797 Cross-Core Communication Interface (CCCI) combines the AP and
++  modem views of CLDMA, CCIF mailboxes, a modem watchdog interrupt, and a
++  reserved shared-memory window. The interface transports framed control and
++  data channels between Linux and firmware already loaded and started by a
++  separate modem lifecycle owner.
++
++  The node does not describe firmware loading, modem power, reset or boot-vector
++  release. The lifecycle owner retains the AP CLDMA register reservations
++  through handoff. The transport needs exclusive ownership of the reset
++  engine before programming queue heads; idle status alone is insufficient.
++
++properties:
++  compatible:
++    const: mediatek,mt6797-ccci
++
++  reg:
++    items:
++      - description: AP view of the always-on CLDMA registers
++      - description: Modem view of the always-on CLDMA registers
++      - description: AP view of the power-domain CLDMA registers
++      - description: Modem view of the power-domain CLDMA registers
++      - description: AP CCIF mailbox registers
++      - description: Modem CCIF mailbox registers
++
++  reg-names:
++    items:
++      - const: ap-cldma-ao
++      - const: md-cldma-ao
++      - const: ap-cldma-pdn
++      - const: md-cldma-pdn
++      - const: ap-ccif
++      - const: md-ccif
++
++  interrupts:
++    items:
++      - description: CLDMA completion and error interrupt
++      - description: AP CCIF mailbox interrupt
++      - description: Modem watchdog interrupt
++
++  interrupt-names:
++    items:
++      - const: cldma
++      - const: ap-ccif
++      - const: md-wdt
++
++  memory-region:
++    maxItems: 1
++    description: Reserved AP-to-modem CCCI shared-memory window.
++
++  memory-region-names:
++    items:
++      - const: md-shared
++
++  rf-clock:
++    type: object
++    description: RF clock policy queried by the modem; AFC updates require the cold-owner lease.
++    additionalProperties: false
++    properties:
++      mediatek,configuration:
++        $ref: /schemas/types.yaml#/definitions/uint32-array
++        minItems: 4
++        maxItems: 4
++        items:
++          enum: [0, 1, 2]
++        description: Per-buffer disabled, software, or hardware control policy.
++      mediatek,driving:
++        $ref: /schemas/types.yaml#/definitions/uint32-array
++        minItems: 4
++        maxItems: 4
++        items:
++          enum: [0, 1, 2, 3]
++        description: Per-buffer drive selection, 0.4, 0.9, 1.4, or 1.9 mA.
++    required:
++      - mediatek,configuration
++      - mediatek,driving
++
++patternProperties:
++  '^sim-eint-[12]$':
++    type: object
++    description: |
++      Immutable SIM1/SIM2 board wiring metadata queried by modem EINT RPC.
++      These are modem-domain interrupt numbers and source selectors, not
++      Linux IRQs or GPIO numbers. This node does not allocate an AP interrupt,
++      select pinctrl, drive GPIOs or control SIM power.
++    additionalProperties: false
++    properties:
++      mediatek,eint-number:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        maximum: 255
++        description: Modem-domain EINT number.
++      mediatek,debounce-us:
++        description: Board debounce interval, converted to modem milliseconds.
++      mediatek,active-high:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        enum: [0, 1]
++        description: One for active-high polarity, zero for active-low.
++      mediatek,edge-triggered:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        enum: [0, 1]
++        description: One for edge sensitivity, zero for level sensitivity.
++      mediatek,socket-type:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        maximum: 255
++        description: Vendor modem SIM socket wiring type.
++      mediatek,dedicated-enable:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        enum: [0, 1]
++        description: Whether the board uses dedicated modem EINT wiring.
++      mediatek,source-selector:
++        $ref: /schemas/types.yaml#/definitions/uint32
++        maximum: 2
++        description: MT6797 modem EINT source mux selector, not AP GPIO number.
++    required:
++      - mediatek,eint-number
++      - mediatek,debounce-us
++      - mediatek,active-high
++      - mediatek,edge-triggered
++      - mediatek,socket-type
++      - mediatek,dedicated-enable
++      - mediatek,source-selector
++
++required:
++  - compatible
++  - reg
++  - reg-names
++  - interrupts
++  - interrupt-names
++  - memory-region
++  - memory-region-names
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++    #include <dt-bindings/interrupt-controller/irq.h>
++
++    reserved-memory {
++        #address-cells = <1>;
++        #size-cells = <1>;
++        ranges;
++
++        ccci_shared: memory@88000000 {
++            reg = <0x88000000 0x600000>;
++            no-map;
++        };
++    };
++
++    modem@10014000 {
++        compatible = "mediatek,mt6797-ccci";
++        reg = <0x10014000 0x1e00>, <0x10015000 0x1e00>,
++              <0x10219000 0x1e00>, <0x1021a000 0x1e00>,
++              <0x10209000 0x1000>, <0x1020a000 0x1000>;
++        reg-names = "ap-cldma-ao", "md-cldma-ao",
++                    "ap-cldma-pdn", "md-cldma-pdn",
++                    "ap-ccif", "md-ccif";
++        interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>,
++                     <GIC_SPI 147 IRQ_TYPE_LEVEL_LOW>,
++                     <GIC_SPI 266 IRQ_TYPE_EDGE_FALLING>;
++        interrupt-names = "cldma", "ap-ccif", "md-wdt";
++        memory-region = <&ccci_shared>;
++        memory-region-names = "md-shared";
++    };
+-- 
+2.43.0
+

@@ -1,0 +1,24 @@
+# The release kernel plus the MT6797 modem driver, for bring-up. Listed last.
+#
+# The modem stays off until userspace registers its calibration files through
+# /dev/mt6797-md1-fs-provider. While it is on, mt6797-spm-sleep refuses SODI.
+CONFIG_LOCALVERSION="-gemini-a53-modem"
+# Off in the usbdiag fragment.
+CONFIG_WWAN=y
+# Defaults of WWAN for PCIe modems, which the Gemini can't have.
+# CONFIG_MHI_WWAN_CTRL is not set
+# CONFIG_MHI_WWAN_MBIM is not set
+# Built in: the start code and the driver can't be modules yet.
+CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT=y
+CONFIG_MTK_MT6797_MD1_MPU_REMAP_PLAN=y
+CONFIG_MTK_MT6797_MD1_LK_HANDOFF=y
+CONFIG_MTK_MT6797_MD1_LK_HANDOFF_PROBE=y
+CONFIG_MTK_MT6797_MD1_BOOT_STATUS_OBSERVE=y
+CONFIG_MTK_MT6797_MD1_PRERELEASE=y
+CONFIG_MTK_MT6797_MD1_COLD_OWNER=y
+CONFIG_MTK_MT6797_MD1_FS_PROVIDER=y
+CONFIG_MTK_MT6797_CCCI=y
+# The modem firmware's own radio set: GSM, TD-SCDMA, WCDMA, LTE and CDMA2000. It
+# includes CDMA, which has no driver here; mtk_mt6797_ccci.requested_radio_policy
+# can ask for less at boot. Used only if the bootloader gives no policy.
+CONFIG_MTK_MT6797_MD1_SUPPORT=12

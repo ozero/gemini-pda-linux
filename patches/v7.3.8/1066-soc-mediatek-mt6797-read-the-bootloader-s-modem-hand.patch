@@ -1,0 +1,3380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] soc: mediatek: mt6797: read the bootloader's modem hand-off
+
+The bootloader loads the modem images and leaves their layout in memory.
+Read and check that hand-off, and work out the memory protection and address
+remap that belong to it. This only reads: the modem stays off.
+
+The CDMA modem's part of the hand-off is checked too, since both share a
+memory area. Nothing here starts that modem.
+
+[gemini-pda-linux: only the Kconfig and Makefile entries whose code is
+here.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ drivers/soc/mediatek/Kconfig                  |   2 +
+ drivers/soc/mediatek/Kconfig.cellular         |  71 ++
+ drivers/soc/mediatek/Makefile                 |   1 +
+ drivers/soc/mediatek/Makefile.cellular        |   9 +
+ .../mediatek/mt6797-md1-firmware-kunit-test.c | 291 +++++++
+ drivers/soc/mediatek/mt6797-md1-firmware.c    | 273 ++++++
+ .../mt6797-md1-lk-handoff-kunit-test.c        | 211 +++++
+ .../mediatek/mt6797-md1-lk-handoff-probe.c    | 805 ++++++++++++++++++
+ drivers/soc/mediatek/mt6797-md1-lk-handoff.c  | 334 ++++++++
+ .../mt6797-md1-mpu-remap-plan-kunit-test.c    | 180 ++++
+ .../soc/mediatek/mt6797-md1-mpu-remap-plan.c  | 250 ++++++
+ drivers/soc/mediatek/mt6797-md3-lk-handoff.c  | 359 ++++++++
+ .../linux/soc/mediatek/mt6797-md1-firmware.h  | 118 +++
+ .../soc/mediatek/mt6797-md1-lk-handoff.h      | 168 ++++
+ .../soc/mediatek/mt6797-md1-mpu-remap-plan.h  |  85 ++
+ .../soc/mediatek/mt6797-md3-lk-handoff.h      |  70 ++
+ 16 files changed, 3227 insertions(+)
+ create mode 100644 drivers/soc/mediatek/Kconfig.cellular
+ create mode 100644 drivers/soc/mediatek/Makefile.cellular
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-firmware-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-firmware.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-lk-handoff-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-lk-handoff.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-mpu-remap-plan-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-mpu-remap-plan.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md3-lk-handoff.c
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-firmware.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md3-lk-handoff.h
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 428eed6aa..a72282fab 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -1032,4 +1032,6 @@ config MT6351_PEEK
+ 
+ 	  If unsure, say N.
+ 
++source "drivers/soc/mediatek/Kconfig.cellular"
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Kconfig.cellular b/drivers/soc/mediatek/Kconfig.cellular
+new file mode 100644
+index 000000000..81d523586
+--- /dev/null
++++ b/drivers/soc/mediatek/Kconfig.cellular
+@@ -0,0 +1,71 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config MTK_MT6797_MD1_FIRMWARE_PREFLIGHT
++	bool "MT6797 MD1 firmware hand-off preflight"
++	help
++	  Build a hardware-free parser for the MT6797 MD1 CCCI check-header handed
++	  from LK to the vendor loader. It validates an already-acquired header or a
++	  complete request_firmware image, including the optional 512-byte partition
++	  wrapper, against an independent reserved-memory contract. It never reads a
++	  block partition or scans for an unanchored header.
++
++config MTK_MT6797_MD1_FIRMWARE_PREFLIGHT_KUNIT_TEST
++	bool "KUnit tests for MT6797 MD1 firmware hand-off preflight"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_FIRMWARE_PREFLIGHT=y
++	help
++	  Exercise known check-header layouts, identity binding, trailing-size,
++	  optional wrapper, integer-overflow and image/reserved-memory fencing
++	  without Device Tree, block I/O, firmware, MMIO, DMA or Gemini hardware.
++
++config MTK_MT6797_MD1_MPU_REMAP_PLAN
++	bool "MT6797 MD1 RMPU/remap diagnostic plan"
++	depends on MTK_MT6797_MD1_FIRMWARE_PREFLIGHT=y
++	help
++	  Build a hardware-free calculation of the final MT6797 vendor MD1 EMI MPU
++	  descriptors and both source-selected remap encodings from an already
++	  validated check-header and LK layout. It has no resource discovery, MMIO,
++	  register-write, clock, power, reset, DMA, CCCI, SIM or RF path.
++
++config MTK_MT6797_MD1_MPU_REMAP_PLAN_KUNIT_TEST
++	bool "KUnit tests for the MT6797 MD1 RMPU/remap diagnostic plan"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	help
++	  Exercise source-derived RMPU mapping, header-domain fallback, both remap
++	  encodings, empty regions and output atomicity without Device Tree, MMIO,
++	  firmware acquisition or Gemini hardware. The suite cannot access MD1.
++
++config MTK_MT6797_MD1_LK_HANDOFF
++	bool "MT6797 MD1 LK CCCI hand-off parser"
++	help
++	  Build a hardware-free parser for the MT6797 CCCI LK hand-off metadata
++	  and linked v2 tag table. It validates acquired bytes only; it has no
++	  Device Tree, physical-memory, firmware, block I/O, MMIO, DMA, power,
++	  reset, clock, interrupt, CCCI, SIM or RF access. It also validates
++	  optional legacy MD3 metadata for copying before the LK table is cleared;
++	  this does not provide MD3 execution or advertise C2K runtime support.
++
++config MTK_MT6797_MD1_LK_HANDOFF_KUNIT_TEST
++	bool "KUnit tests for MT6797 MD1 LK CCCI hand-off parser"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_LK_HANDOFF=y
++	help
++	  Exercise the fixed v2 hand-off shape and malformed linked-tag boundaries
++	  without Device Tree, physical-memory, block I/O or Gemini hardware. The
++	  suite has no platform driver and cannot access MD1 power, reset or CCCI.
++	  It also exercises parsed memory and shared-memory boundary records.
++
++config MTK_MT6797_MD1_LK_HANDOFF_PROBE
++	bool "MT6797 MD1 read-only LK CCCI hand-off probe"
++	depends on OF
++	depends on MTK_MT6797_MD1_FIRMWARE_PREFLIGHT=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	depends on MTK_MT6797_MD1_LK_HANDOFF=y
++	help
++	  Build the separately-gated MT6797 MD1 LK hand-off probe. It requires a
++	  disabled-by-default Device Tree node and an explicit read-only boot/module
++	  parameter. When all gates are enabled, it validates /chosen metadata and
++	  CCCI reserved-memory ownership before reading the LK tag table, then
++	  unmaps it and stops before modem partition I/O, MPU/remap, clocks, power,
++	  reset, CCIF, CLDMA, DMA, SIM, RF or a modem boot request.
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 4017ae37a..ea8de406f 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -93,3 +93,4 @@ obj-$(CONFIG_MTK_MT6797_VDEC_PROBE) += mt6797-vdec-probe.o
+ obj-$(CONFIG_MTK_MT6797_VDEC_REPLAY) += mt6797-vdec-replay.o
+ obj-$(CONFIG_MT6797_GATE_UNUSED) += mt6797-gate-unused.o
+ obj-$(CONFIG_MT6351_PEEK) += mt6351-peek.o
++include $(src)/Makefile.cellular
+diff --git a/drivers/soc/mediatek/Makefile.cellular b/drivers/soc/mediatek/Makefile.cellular
+new file mode 100644
+index 000000000..17597f62b
+--- /dev/null
++++ b/drivers/soc/mediatek/Makefile.cellular
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT) += mt6797-md1-firmware.o
++obj-$(CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT_KUNIT_TEST) += mt6797-md1-firmware-kunit-test.o
++obj-$(CONFIG_MTK_MT6797_MD1_MPU_REMAP_PLAN) += mt6797-md1-mpu-remap-plan.o
++obj-$(CONFIG_MTK_MT6797_MD1_MPU_REMAP_PLAN_KUNIT_TEST) += mt6797-md1-mpu-remap-plan-kunit-test.o
++obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF) += mt6797-md1-lk-handoff.o
++obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF) += mt6797-md3-lk-handoff.o
++obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF_KUNIT_TEST) += mt6797-md1-lk-handoff-kunit-test.o
++obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF_PROBE) += mt6797-md1-lk-handoff-probe.o
+diff --git a/drivers/soc/mediatek/mt6797-md1-firmware-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-firmware-kunit-test.c
+new file mode 100644
+index 000000000..4ee57cbd6
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-firmware-kunit-test.c
+@@ -0,0 +1,291 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hardware-free tests for the MT6797 MD1 firmware hand-off validator. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/module.h>
++#include <linux/soc/mediatek/mt6797-md1-firmware.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define MD1_TEST_MD_RESERVATION	0x0a100000
++#define MD1_TEST_SHARED_RESERVATION	0x00600000
++#define MD1_TEST_RAW_IMAGE_SIZE	0x01000000
++
++static const struct mt6797_md1_firmware_contract mt6797_md1_test_contract = {
++	.md_reserved_size = MD1_TEST_MD_RESERVATION,
++	.ap_md_shared_reserved_size = MD1_TEST_SHARED_RESERVATION,
++	.md_to_md_shared_reserved_size = MD1_TEST_SHARED_RESERVATION,
++	.raw_image_size = MD1_TEST_RAW_IMAGE_SIZE,
++};
++
++static int mt6797_md1_test_validate(const void *header, size_t header_size,
++				    struct mt6797_md1_firmware_info *info)
++{
++	return mt6797_md1_firmware_validate(header, header_size,
++					    &mt6797_md1_test_contract, info);
++}
++
++static void mt6797_md1_test_make_header(u8 *header, u32 version, u32 size)
++{
++	memset(header, 0, size);
++	memcpy(header, MT6797_MD1_CHECK_HEADER_MAGIC,
++	       MT6797_MD1_CHECK_HEADER_MAGIC_SIZE);
++	put_unaligned_le32(version, header + MT6797_MD1_CHECK_HEADER_VERSION_OFFSET);
++	put_unaligned_le32(2, header + MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	put_unaligned_le32(9, header + MT6797_MD1_CHECK_HEADER_IMAGE_TYPE_OFFSET);
++	memcpy(header + MT6797_MD1_CHECK_HEADER_PLATFORM_OFFSET, "MT6797E1", 8);
++	header[MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET] = 1;
++	put_unaligned_le32(MD1_TEST_MD_RESERVATION,
++			   header + MT6797_MD1_CHECK_HEADER_MEM_SIZE_OFFSET);
++	put_unaligned_le32(MD1_TEST_RAW_IMAGE_SIZE,
++			   header + MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	put_unaligned_le32(MT6797_MD1_DSP_ON_EMI_DISABLED,
++			   header + MT6797_MD1_CHECK_HEADER_DSP_OFFSET);
++	put_unaligned_le32(0, header + MT6797_MD1_CHECK_HEADER_DSP_SIZE_OFFSET);
++	put_unaligned_le32(1, header + MT6797_MD1_CHECK_HEADER_REGION_COUNT_OFFSET);
++	put_unaligned_le32(0, header + MT6797_MD1_CHECK_HEADER_REGION_OFFSET);
++	put_unaligned_le32(0x10000, header +
++			   MT6797_MD1_CHECK_HEADER_REGION_OFFSET + sizeof(u32));
++	if (version >= 5) {
++		put_unaligned_le32(0x200000,
++				   header + MT6797_MD1_CHECK_HEADER_ARM7_OFFSET);
++		put_unaligned_le32(0x100000,
++				   header + MT6797_MD1_CHECK_HEADER_ARM7_SIZE_OFFSET);
++	}
++	if (version == 6) {
++		put_unaligned_le32(0x100000,
++				   header + MT6797_MD1_CHECK_HEADER_V6_AP_SMEM_OFFSET);
++		put_unaligned_le32(0x200000, header +
++				   MT6797_MD1_CHECK_HEADER_V6_MD_TO_MD_SMEM_OFFSET);
++	}
++	put_unaligned_le32(size, header + size - sizeof(u32));
++}
++
++static void mt6797_md1_test_valid_v6(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	KUNIT_ASSERT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), 0);
++	KUNIT_EXPECT_EQ(test, info.header_version, 6U);
++	KUNIT_EXPECT_EQ(test, info.raw_image_size, MD1_TEST_RAW_IMAGE_SIZE);
++	KUNIT_EXPECT_STREQ(test, info.platform, "MT6797E1");
++	KUNIT_EXPECT_FALSE(test, info.dsp_on_emi);
++	KUNIT_EXPECT_TRUE(test, info.has_arm7);
++	KUNIT_EXPECT_TRUE(test, info.has_v6_shared_memory);
++}
++
++static void mt6797_md1_test_rejects_non_md1_header(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V34_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 4, sizeof(header));
++	header[MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET] = 3;
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -EXDEV);
++}
++
++static void mt6797_md1_test_rejects_wrong_wire_size(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header,
++			MT6797_MD1_CHECK_HEADER_V5_SIZE, &info), -EMSGSIZE);
++}
++
++static void mt6797_md1_test_rejects_unsupported_version(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	put_unaligned_le32(7, header + MT6797_MD1_CHECK_HEADER_VERSION_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info),
++		-EOPNOTSUPP);
++}
++
++static void mt6797_md1_test_rejects_bad_trailing_size(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	put_unaligned_le32(sizeof(header) - 4,
++			   header + sizeof(header) - sizeof(u32));
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -EBADMSG);
++}
++
++static void mt6797_md1_test_rejects_invalid_product_and_image_type(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	put_unaligned_le32(3, header + MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -EINVAL);
++	put_unaligned_le32(2, header + MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	put_unaligned_le32(23, header + MT6797_MD1_CHECK_HEADER_IMAGE_TYPE_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -EINVAL);
++}
++
++static void mt6797_md1_test_rejects_oversized_shared_memory(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 6, sizeof(header));
++	put_unaligned_le32(MD1_TEST_SHARED_RESERVATION + 1,
++			   header + MT6797_MD1_CHECK_HEADER_V6_AP_SMEM_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -ERANGE);
++}
++
++static void mt6797_md1_test_does_not_mutate_output_on_failure(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V34_SIZE];
++	struct mt6797_md1_firmware_info info;
++	struct mt6797_md1_firmware_info original;
++
++	mt6797_md1_test_make_header(header, 4, sizeof(header));
++	memset(&info, 0xa5, sizeof(info));
++	original = info;
++	put_unaligned_le32(3, header + MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -EINVAL);
++	KUNIT_EXPECT_EQ(test, memcmp(&info, &original, sizeof(info)), 0);
++}
++
++static void mt6797_md1_test_rejects_overflowed_region(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V34_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 4, sizeof(header));
++	put_unaligned_le32(0xfffffff0,
++			   header + MT6797_MD1_CHECK_HEADER_REGION_OFFSET);
++	put_unaligned_le32(0x40, header +
++			   MT6797_MD1_CHECK_HEADER_REGION_OFFSET + sizeof(u32));
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -ERANGE);
++}
++
++static void mt6797_md1_test_rejects_unbound_image_size(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V34_SIZE];
++	struct mt6797_md1_firmware_info info;
++
++	mt6797_md1_test_make_header(header, 4, sizeof(header));
++	put_unaligned_le32(MD1_TEST_RAW_IMAGE_SIZE - 4,
++			   header + MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_test_validate(header, sizeof(header), &info), -ERANGE);
++}
++
++static void mt6797_md1_test_valid_complete_image(struct kunit *test)
++{
++	const size_t raw_size = 0x2000;
++	const size_t total = raw_size + MT6797_MD1_CHECK_HEADER_V6_SIZE;
++	struct mt6797_md1_firmware_contract contract = mt6797_md1_test_contract;
++	struct mt6797_md1_firmware_image image;
++	u8 *data = kunit_kzalloc(test, total, GFP_KERNEL);
++	u8 *header;
++
++	KUNIT_ASSERT_NOT_NULL(test, data);
++	header = data + raw_size;
++	mt6797_md1_test_make_header(header, 6, MT6797_MD1_CHECK_HEADER_V6_SIZE);
++	put_unaligned_le32(raw_size,
++		header + MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	contract.raw_image_size = 0;
++	KUNIT_ASSERT_EQ(test, mt6797_md1_firmware_image_validate(data, total,
++		&contract, &image), 0);
++	KUNIT_EXPECT_EQ(test, image.payload_offset, 0UL);
++	KUNIT_EXPECT_EQ(test, image.payload_size, total);
++	KUNIT_EXPECT_EQ(test, image.check_header_offset, raw_size);
++	KUNIT_EXPECT_EQ(test, image.info.raw_image_size, (u32)raw_size);
++}
++
++static void mt6797_md1_test_valid_wrapped_image(struct kunit *test)
++{
++	const size_t raw_size = 0x2000;
++	const size_t payload_size = raw_size + MT6797_MD1_CHECK_HEADER_V34_SIZE;
++	const size_t total = MT6797_MD1_IMAGE_WRAPPER_SIZE + payload_size;
++	struct mt6797_md1_firmware_contract contract = mt6797_md1_test_contract;
++	struct mt6797_md1_firmware_image image;
++	u8 *data = kunit_kzalloc(test, total, GFP_KERNEL);
++	u8 *header;
++
++	KUNIT_ASSERT_NOT_NULL(test, data);
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_MAGIC, data);
++	put_unaligned_le32(payload_size,
++		data + MT6797_MD1_IMAGE_WRAPPER_DSIZE_OFFSET);
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC,
++		data + MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC_OFFSET);
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_SIZE,
++		data + MT6797_MD1_IMAGE_WRAPPER_HEADER_SIZE_OFFSET);
++	header = data + MT6797_MD1_IMAGE_WRAPPER_SIZE + raw_size;
++	mt6797_md1_test_make_header(header, 4, MT6797_MD1_CHECK_HEADER_V34_SIZE);
++	put_unaligned_le32(raw_size,
++		header + MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	contract.raw_image_size = 0;
++	KUNIT_ASSERT_EQ(test, mt6797_md1_firmware_image_validate(data, total,
++		&contract, &image), 0);
++	KUNIT_EXPECT_EQ(test, image.payload_offset,
++		(size_t)MT6797_MD1_IMAGE_WRAPPER_SIZE);
++	KUNIT_EXPECT_EQ(test, image.payload_size, payload_size);
++	KUNIT_EXPECT_EQ(test, image.check_header_offset,
++		MT6797_MD1_IMAGE_WRAPPER_SIZE + raw_size);
++}
++
++static void mt6797_md1_test_rejects_malformed_wrapper(struct kunit *test)
++{
++	u8 data[MT6797_MD1_IMAGE_WRAPPER_SIZE] = {};
++	size_t offset = 0xa5, size = 0x5a;
++
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_MAGIC, data);
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC,
++		data + MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC_OFFSET);
++	put_unaligned_le32(MT6797_MD1_IMAGE_WRAPPER_SIZE,
++		data + MT6797_MD1_IMAGE_WRAPPER_HEADER_SIZE_OFFSET);
++	put_unaligned_le32(1, data + MT6797_MD1_IMAGE_WRAPPER_DSIZE_OFFSET);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_firmware_payload(data, sizeof(data),
++		&offset, &size), -EMSGSIZE);
++	KUNIT_EXPECT_EQ(test, offset, (size_t)0xa5);
++	KUNIT_EXPECT_EQ(test, size, (size_t)0x5a);
++}
++
++static struct kunit_case mt6797_md1_firmware_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_test_valid_v6),
++	KUNIT_CASE(mt6797_md1_test_rejects_non_md1_header),
++	KUNIT_CASE(mt6797_md1_test_rejects_wrong_wire_size),
++	KUNIT_CASE(mt6797_md1_test_rejects_unsupported_version),
++	KUNIT_CASE(mt6797_md1_test_rejects_bad_trailing_size),
++	KUNIT_CASE(mt6797_md1_test_rejects_invalid_product_and_image_type),
++	KUNIT_CASE(mt6797_md1_test_rejects_oversized_shared_memory),
++	KUNIT_CASE(mt6797_md1_test_does_not_mutate_output_on_failure),
++	KUNIT_CASE(mt6797_md1_test_rejects_overflowed_region),
++	KUNIT_CASE(mt6797_md1_test_rejects_unbound_image_size),
++	KUNIT_CASE(mt6797_md1_test_valid_complete_image),
++	KUNIT_CASE(mt6797_md1_test_valid_wrapped_image),
++	KUNIT_CASE(mt6797_md1_test_rejects_malformed_wrapper),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_firmware_test_suite = {
++	.name = "mt6797-md1-firmware",
++	.test_cases = mt6797_md1_firmware_test_cases,
++};
++
++kunit_test_suite(mt6797_md1_firmware_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-firmware.c b/drivers/soc/mediatek/mt6797-md1-firmware.c
+new file mode 100644
+index 000000000..51bcd4e78
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-firmware.c
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fail-closed validation of the MT6797 MD1 CCCI check-header hand-off.
++ *
++ * The 3.18 MT6797 vendor loader obtains both a `md1_chk` blob and an `md1img`
++ * raw length from LK, then parses the blob before setting EMI MPU state:
++ *
++ * drivers/misc/mediatek/ccci_util/ccci_util_lib_fo.c:775-786
++ * drivers/misc/mediatek/ccci_util/ccci_util_lib_load_img.c:284-504
++ * drivers/misc/mediatek/eccci/mt6797/ccci_platform.c:381-384
++ *
++ * There is deliberately no block-device reader here.  A partition's padded
++ * size cannot identify the check-header location: LK's raw-image length is a
++ * separate hand-off value.  Treating a scan result as boot authority would
++ * make a malformed or stale partition indistinguishable from a valid image.
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/overflow.h>
++#include <linux/soc/mediatek/mt6797-md1-firmware.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++static bool mt6797_md1_range_valid(u32 offset, u32 length, u32 limit)
++{
++	u32 end;
++
++	return !check_add_overflow(offset, length, &end) && end <= limit;
++}
++
++static int mt6797_md1_header_size_for_version(u32 version)
++{
++	switch (version) {
++	case 4:
++		return MT6797_MD1_CHECK_HEADER_V34_SIZE;
++	case 5:
++		return MT6797_MD1_CHECK_HEADER_V5_SIZE;
++	case 6:
++		return MT6797_MD1_CHECK_HEADER_V6_SIZE;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int mt6797_md1_validate_regions(const u8 *header, u32 count,
++				       const struct mt6797_md1_firmware_contract *contract)
++{
++	u32 i;
++
++	if (count > MT6797_MD1_CHECK_HEADER_REGION_MAX)
++		return -EINVAL;
++
++	for (i = 0; i < count; i++) {
++		u32 offset = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			i * MT6797_MD1_CHECK_HEADER_REGION_STRIDE);
++		u32 size = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			i * MT6797_MD1_CHECK_HEADER_REGION_STRIDE + sizeof(u32));
++
++		if (!mt6797_md1_range_valid(offset, size,
++					    contract->md_reserved_size))
++			return -ERANGE;
++	}
++
++	return 0;
++}
++
++int mt6797_md1_firmware_validate(const void *data, size_t header_size,
++				 const struct mt6797_md1_firmware_contract *contract,
++				 struct mt6797_md1_firmware_info *info)
++{
++	const u8 *header = data;
++	u32 declared_size, version, product_version, image_type, memory_size, image_size;
++	u32 dsp_offset, dsp_size, arm7_offset = 0, arm7_size = 0;
++	u32 region_count, ap_md_smem_size = 0, md_to_md_smem_size = 0;
++	int expected_size, ret;
++
++	if (!header || !contract || !info || !contract->md_reserved_size ||
++	    !contract->raw_image_size)
++		return -EINVAL;
++	if (header_size < MT6797_MD1_CHECK_HEADER_V34_SIZE ||
++	    header_size > MT6797_MD1_CHECK_HEADER_V6_SIZE)
++		return -EMSGSIZE;
++	if (memcmp(header, MT6797_MD1_CHECK_HEADER_MAGIC,
++		   MT6797_MD1_CHECK_HEADER_MAGIC_SIZE))
++		return -EBADMSG;
++
++	version = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_VERSION_OFFSET);
++	expected_size = mt6797_md1_header_size_for_version(version);
++	if (expected_size < 0)
++		return expected_size;
++	if (header_size != expected_size)
++		return -EMSGSIZE;
++
++	declared_size = get_unaligned_le32(header + header_size - sizeof(u32));
++	if (declared_size != header_size)
++		return -EBADMSG;
++	if (header[MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET] != 1)
++		return -EXDEV;
++
++	product_version = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	if (product_version != 1 && product_version != 2)
++		return -EINVAL;
++	image_type = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_IMAGE_TYPE_OFFSET);
++	if (!image_type || image_type > MT6797_MD1_MAX_IMAGE_TYPE)
++		return -EINVAL;
++
++	memory_size = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_MEM_SIZE_OFFSET);
++	image_size = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	if (!memory_size || memory_size > contract->md_reserved_size ||
++	    !image_size || image_size != contract->raw_image_size ||
++	    image_size > memory_size)
++		return -ERANGE;
++
++	dsp_offset = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_DSP_OFFSET);
++	dsp_size = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_DSP_SIZE_OFFSET);
++	/* The vendor loader's disabled marker overrides dsp_size; preserve that. */
++	if (dsp_offset != MT6797_MD1_DSP_ON_EMI_DISABLED &&
++	    !mt6797_md1_range_valid(dsp_offset, dsp_size,
++				    contract->md_reserved_size))
++		return -ERANGE;
++
++	region_count = get_unaligned_le32(header +
++		MT6797_MD1_CHECK_HEADER_REGION_COUNT_OFFSET);
++	/*
++	 * The vendor parser copies all eight v4 entries (not just region_num),
++	 * then MT6797 MPU code consumes fixed region indices.  It does not prove
++	 * that zero or overlapping entries are invalid, so only reject arithmetic
++	 * escapes here; a future MPU owner needs a reviewed semantic policy.
++	 */
++	ret = mt6797_md1_validate_regions(header,
++					  MT6797_MD1_CHECK_HEADER_REGION_MAX, contract);
++	if (ret)
++		return ret;
++
++	if (version >= 5) {
++		arm7_offset = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_ARM7_OFFSET);
++		arm7_size = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_ARM7_SIZE_OFFSET);
++		/* The vendor loader treats ARM7 as absent unless both values are nonzero. */
++		if (!!arm7_offset != !!arm7_size)
++			return -EINVAL;
++		if (arm7_size && !mt6797_md1_range_valid(arm7_offset, arm7_size,
++							 contract->md_reserved_size))
++			return -ERANGE;
++	}
++
++	if (version == 6) {
++		ap_md_smem_size = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_V6_AP_SMEM_OFFSET);
++		md_to_md_smem_size = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_V6_MD_TO_MD_SMEM_OFFSET);
++		if (!contract->ap_md_shared_reserved_size ||
++		    !contract->md_to_md_shared_reserved_size ||
++		    ap_md_smem_size > contract->ap_md_shared_reserved_size ||
++		    md_to_md_smem_size > contract->md_to_md_shared_reserved_size)
++			return -ERANGE;
++	}
++
++	memset(info, 0, sizeof(*info));
++	info->header_size = header_size;
++	info->header_version = version;
++	info->product_version = product_version;
++	info->image_type = image_type;
++	info->md_memory_size = memory_size;
++	info->raw_image_size = image_size;
++	info->dsp_offset = dsp_offset;
++	info->dsp_size = dsp_size;
++	info->arm7_offset = arm7_offset;
++	info->arm7_size = arm7_size;
++	info->ap_md_smem_size = ap_md_smem_size;
++	info->md_to_md_smem_size = md_to_md_smem_size;
++	info->bind_sys_id = header[MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET];
++	info->region_count = region_count;
++	memcpy(info->platform, header + MT6797_MD1_CHECK_HEADER_PLATFORM_OFFSET,
++	       MT6797_MD1_CHECK_HEADER_PLATFORM_SIZE);
++	info->dsp_on_emi = dsp_offset != MT6797_MD1_DSP_ON_EMI_DISABLED;
++	info->has_arm7 = arm7_size != 0;
++	info->has_v6_shared_memory = version == 6;
++	return 0;
++}
++
++int mt6797_md1_firmware_payload(const void *data, size_t size,
++				 size_t *payload_offset, size_t *payload_size)
++{
++	const u8 *bytes = data;
++	u32 data_size, header_size;
++
++	if (!bytes || !payload_offset || !payload_size || !size)
++		return -EINVAL;
++
++	if (size >= MT6797_MD1_IMAGE_WRAPPER_SIZE &&
++	    get_unaligned_le32(bytes) == MT6797_MD1_IMAGE_WRAPPER_MAGIC) {
++		if (get_unaligned_le32(bytes +
++			MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC_OFFSET) !=
++			MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC)
++			return -EBADMSG;
++		header_size = get_unaligned_le32(bytes +
++			MT6797_MD1_IMAGE_WRAPPER_HEADER_SIZE_OFFSET);
++		data_size = get_unaligned_le32(bytes +
++			MT6797_MD1_IMAGE_WRAPPER_DSIZE_OFFSET);
++		if (header_size < MT6797_MD1_IMAGE_WRAPPER_SIZE ||
++		    header_size > size || !data_size || data_size > size - header_size)
++			return -EMSGSIZE;
++		*payload_offset = header_size;
++		*payload_size = data_size;
++		return 0;
++	}
++
++	*payload_offset = 0;
++	*payload_size = size;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_firmware_payload);
++
++int mt6797_md1_firmware_image_validate(const void *data, size_t size,
++			 const struct mt6797_md1_firmware_contract *contract,
++			 struct mt6797_md1_firmware_image *image)
++{
++	struct mt6797_md1_firmware_contract file_contract;
++	struct mt6797_md1_firmware_image result;
++	const u8 *payload;
++	size_t header_offset;
++	u32 header_size, raw_size;
++	int ret;
++
++	if (!data || !contract || !image || !contract->md_reserved_size)
++		return -EINVAL;
++
++	memset(&result, 0, sizeof(result));
++	ret = mt6797_md1_firmware_payload(data, size, &result.payload_offset,
++					 &result.payload_size);
++	if (ret)
++		return ret;
++	if (result.payload_size < MT6797_MD1_CHECK_HEADER_V34_SIZE)
++		return -EMSGSIZE;
++	payload = (const u8 *)data + result.payload_offset;
++	header_size = get_unaligned_le32(payload + result.payload_size - sizeof(u32));
++	if (header_size != MT6797_MD1_CHECK_HEADER_V34_SIZE &&
++	    header_size != MT6797_MD1_CHECK_HEADER_V5_SIZE &&
++	    header_size != MT6797_MD1_CHECK_HEADER_V6_SIZE)
++		return -EBADMSG;
++	header_offset = result.payload_size - header_size;
++	if (memcmp(payload + header_offset, MT6797_MD1_CHECK_HEADER_MAGIC,
++		   MT6797_MD1_CHECK_HEADER_MAGIC_SIZE))
++		return -EBADMSG;
++	raw_size = get_unaligned_le32(payload + header_offset +
++		MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	/* Vendor accepts padding between md_img_size and the trailing header. */
++	if (!raw_size || raw_size > header_offset)
++		return -ERANGE;
++
++	file_contract = *contract;
++	file_contract.raw_image_size = raw_size;
++	ret = mt6797_md1_firmware_validate(payload + header_offset, header_size,
++					   &file_contract, &result.info);
++	if (ret)
++		return ret;
++	result.check_header_offset = result.payload_offset + header_offset;
++	*image = result;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_firmware_image_validate);
+diff --git a/drivers/soc/mediatek/mt6797-md1-lk-handoff-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-lk-handoff-kunit-test.c
+new file mode 100644
+index 000000000..a849872f2
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-lk-handoff-kunit-test.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hardware-free tests for the MT6797 MD1 LK CCCI hand-off parser. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/module.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define MD1_TEST_TABLE_SIZE	1024
++
++static void mt6797_md1_lk_test_make_info(u8 *data, u32 table_size,
++					 u32 tag_count)
++{
++	memset(data, 0, MT6797_MD1_LK_INFO_V2_SIZE);
++	put_unaligned_le64(0x88000000, data);
++	put_unaligned_le32(table_size, data + 8);
++	put_unaligned_le32(2, data + 16);
++	put_unaligned_le32(tag_count, data + 20);
++}
++
++static void mt6797_md1_lk_test_put_tag(u8 *table, u32 offset,
++				       const char *name, u32 data_offset,
++					u32 data_size, u32 next_offset)
++{
++	memcpy(table + offset, name, strlen(name) + 1);
++	put_unaligned_le32(data_offset, table + offset + 64);
++	put_unaligned_le32(data_size, table + offset + 68);
++	put_unaligned_le32(next_offset, table + offset + 72);
++}
++
++static void mt6797_md1_lk_test_parses_live_shape(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_INFO_V2_SIZE];
++	struct mt6797_md1_lk_info info;
++
++	/* The read-only Gemini mainline probe observed this v2 shape. */
++	mt6797_md1_lk_test_make_info(data, 0xa20, 22);
++	put_unaligned_le32(5, data + 24);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_lk_info_parse_v2(data, sizeof(data),
++							  &info), 0);
++	KUNIT_EXPECT_EQ(test, info.table_phys, 0x88000000ULL);
++	KUNIT_EXPECT_EQ(test, info.table_size, 0xa20U);
++	KUNIT_EXPECT_EQ(test, info.tag_count, 22U);
++	KUNIT_EXPECT_EQ(test, info.load_flags, 5U);
++}
++
++static void mt6797_md1_lk_test_rejects_packed_44_byte_v2(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_INFO_V2_SIZE];
++	struct mt6797_md1_lk_info info;
++
++	mt6797_md1_lk_test_make_info(data, 0xa20, 22);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_info_parse_v2(data, 44, &info),
++			-EMSGSIZE);
++}
++
++static void mt6797_md1_lk_test_rejects_incoherent_info(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_INFO_V2_SIZE];
++	struct mt6797_md1_lk_info info;
++
++	mt6797_md1_lk_test_make_info(data, 0x100, 22);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_info_parse_v2(data, sizeof(data),
++							  &info), -EINVAL);
++}
++
++static void mt6797_md1_lk_test_does_not_mutate_output_on_failure(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_INFO_V2_SIZE];
++	struct mt6797_md1_lk_info info;
++	struct mt6797_md1_lk_info original;
++
++	mt6797_md1_lk_test_make_info(data, 0x100, 22);
++	memset(&info, 0xa5, sizeof(info));
++	original = info;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_info_parse_v2(data, sizeof(data),
++							   &info), -EINVAL);
++	KUNIT_EXPECT_EQ(test, memcmp(&info, &original, sizeof(info)), 0);
++}
++
++static void mt6797_md1_lk_test_finds_linked_tag(struct kunit *test)
++{
++	u8 table[MD1_TEST_TABLE_SIZE] = { };
++	struct mt6797_md1_lk_tag tag;
++
++	mt6797_md1_lk_test_put_tag(table, 0, "hdr_count", 228, 4,
++				   MT6797_MD1_LK_TAG_V2_SIZE);
++	mt6797_md1_lk_test_put_tag(table, MT6797_MD1_LK_TAG_V2_SIZE,
++				   "md1_chk", 232, 512,
++					2 * MT6797_MD1_LK_TAG_V2_SIZE);
++	mt6797_md1_lk_test_put_tag(table, 2 * MT6797_MD1_LK_TAG_V2_SIZE,
++				   "md1img", 744, 4, 0);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_lk_tag_find_v2(table, sizeof(table), 3,
++							"md1_chk", &tag), 0);
++	KUNIT_EXPECT_EQ(test, tag.data_offset, 232U);
++	KUNIT_EXPECT_EQ(test, tag.data_size, 512U);
++}
++
++static void mt6797_md1_lk_test_rejects_oob_linked_data(struct kunit *test)
++{
++	u8 table[MD1_TEST_TABLE_SIZE] = { };
++	struct mt6797_md1_lk_tag tag;
++
++	mt6797_md1_lk_test_put_tag(table, 0, "md1_chk", 800, 512, 0);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_tag_find_v2(table, sizeof(table), 1,
++							"md1_chk", &tag), -ERANGE);
++}
++
++static void mt6797_md1_lk_test_parses_md1_memory_record(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_MODEM_INFO_SIZE] = { };
++	struct mt6797_md1_lk_modem_info info;
++
++	put_unaligned_le64(0xb4000000, data);
++	/* LK MD1 image is 128 MiB; the live mblock-6 CCCI lease is larger. */
++	put_unaligned_le32(0x08000000, data + 8);
++	data[12] = MT6797_MD1_LK_MD1_INDEX;
++	data[14] = 9;
++	data[15] = 2;
++	KUNIT_ASSERT_EQ(test, mt6797_md1_lk_modem_info_find(data, sizeof(data),
++								 MT6797_MD1_LK_MD1_INDEX, &info), 0);
++	KUNIT_EXPECT_EQ(test, info.base_phys, 0xb4000000ULL);
++	KUNIT_EXPECT_EQ(test, info.size, 0x08000000U);
++	KUNIT_EXPECT_EQ(test, info.load_error, (s8)0);
++}
++
++static void mt6797_md1_lk_test_rejects_oob_shared_memory(struct kunit *test)
++{
++	u8 data[MT6797_MD1_LK_SMEM_LAYOUT_SIZE] = { };
++	struct mt6797_md1_lk_smem_layout layout;
++
++	put_unaligned_le64(0x88000000, data);
++	put_unaligned_le32(0x400000, data + 12);
++	put_unaligned_le32(0x600000, data + 32);
++	put_unaligned_le32(0x400000, data + 24);
++	put_unaligned_le32(0x300000, data + 28);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_smem_layout_parse(data, sizeof(data),
++								   &layout), -ERANGE);
++}
++
++static void mt6797_md1_lk_test_load_evidence_is_not_execution(struct kunit *test)
++{
++	struct mt6797_md1_lk_info lk_info = {
++		.load_flags = MT6797_MD1_LK_MD1_LOAD_FLAG,
++	};
++	struct mt6797_md1_lk_modem_info md1 = {
++		.md_id = MT6797_MD1_LK_MD1_INDEX,
++	};
++	enum mt6797_md1_lk_md1_load_evidence evidence;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_lk_md1_load_evidence(&lk_info, &md1,
++							  &evidence), 0);
++	KUNIT_EXPECT_EQ(test, evidence,
++				MT6797_MD1_LK_MD1_LOAD_EXECUTION_UNKNOWN);
++}
++
++static void mt6797_md1_lk_test_load_evidence_rejects_missing_flag(struct kunit *test)
++{
++	struct mt6797_md1_lk_info lk_info = { };
++	struct mt6797_md1_lk_modem_info md1 = {
++		.md_id = MT6797_MD1_LK_MD1_INDEX,
++	};
++	enum mt6797_md1_lk_md1_load_evidence evidence =
++		MT6797_MD1_LK_MD1_LOAD_EXECUTION_UNKNOWN;
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_md1_load_evidence(&lk_info, &md1,
++							   &evidence), -ENODATA);
++	KUNIT_EXPECT_EQ(test, evidence, MT6797_MD1_LK_MD1_LOAD_NONE);
++}
++
++static void mt6797_md1_lk_test_load_evidence_error_wins_over_flag(struct kunit *test)
++{
++	struct mt6797_md1_lk_info lk_info = {
++		.load_flags = MT6797_MD1_LK_MD1_LOAD_FLAG,
++		.md_error = { [MT6797_MD1_LK_MD1_INDEX] = -7 },
++	};
++	struct mt6797_md1_lk_modem_info md1 = {
++		.md_id = MT6797_MD1_LK_MD1_INDEX,
++	};
++	enum mt6797_md1_lk_md1_load_evidence evidence;
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_lk_md1_load_evidence(&lk_info, &md1,
++							   &evidence), -EIO);
++	KUNIT_EXPECT_EQ(test, evidence, MT6797_MD1_LK_MD1_LOAD_FAILED);
++}
++
++static struct kunit_case mt6797_md1_lk_handoff_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_lk_test_parses_live_shape),
++	KUNIT_CASE(mt6797_md1_lk_test_rejects_packed_44_byte_v2),
++	KUNIT_CASE(mt6797_md1_lk_test_rejects_incoherent_info),
++	KUNIT_CASE(mt6797_md1_lk_test_does_not_mutate_output_on_failure),
++	KUNIT_CASE(mt6797_md1_lk_test_finds_linked_tag),
++	KUNIT_CASE(mt6797_md1_lk_test_rejects_oob_linked_data),
++	KUNIT_CASE(mt6797_md1_lk_test_parses_md1_memory_record),
++	KUNIT_CASE(mt6797_md1_lk_test_rejects_oob_shared_memory),
++	KUNIT_CASE(mt6797_md1_lk_test_load_evidence_is_not_execution),
++	KUNIT_CASE(mt6797_md1_lk_test_load_evidence_rejects_missing_flag),
++	KUNIT_CASE(mt6797_md1_lk_test_load_evidence_error_wins_over_flag),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_lk_handoff_test_suite = {
++	.name = "mt6797-md1-lk-handoff",
++	.test_cases = mt6797_md1_lk_handoff_test_cases,
++};
++
++kunit_test_suite(mt6797_md1_lk_handoff_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+new file mode 100644
+index 000000000..fcae900f7
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-lk-handoff-probe.c
+@@ -0,0 +1,805 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Separately-gated, read-only MT6797 MD1 LK hand-off probe.
++ *
++ * The MT6797 3.18 CCCI implementation consumes ccci,modem_info_v2 from
++ * /chosen, maps the reported tag table, then obtains hdr_count, hdr_tbl_inf,
++ * smem_layout, md1_chk and md1img from it:
++ *
++ * drivers/misc/mediatek/ccci_util/ccci_util_lib_fo.c:295-355, 639-750,
++ * 755-786, 845-889
++ *
++ * This clean-room probe is intentionally narrower. It maps only the LK table
++ * after independently proving its address belongs to a no-map CCCI carve-out.
++ * It reads and validates metadata, immediately unmaps it, and stops before
++ * modem partition I/O, EMI MPU/remap, clocks, power, reset, CCIF, CLDMA, DMA,
++ * interrupts, shared-memory writes, SIM, RF, or a modem boot request.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/errno.h>
++#include <linux/ioport.h>
++#include <linux/kernel.h>
++#include <linux/memremap.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/overflow.h>
++#include <linux/platform_device.h>
++#include <linux/seq_file.h>
++#include <linux/soc/mediatek/mt6797-md1-firmware.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++#include <linux/soc/mediatek/mt6797-md3-lk-handoff.h>
++#include <linux/unaligned.h>
++
++#define MT6797_MD1_LK_HDR_COUNT_SIZE		4
++#define MT6797_MD1_LK_MAX_MODEM_RECORDS	4
++
++/*
++ * LK rewrites Gemini's boot DT /reserved-memory before Linux sees it.  The
++ * archived hardware FDT has exactly these three CCCI mblocks.  They are not
++ * interchangeable with the build-time reserve-memory-ccci_* nodes: MD1 is a
++ * sub-range of mblock-6, while mblock-7 is a distinct LK CCCI lease.
++ */
++#define MT6797_MD1_LIVE_CCCI_COMPAT		"mediatek,ccci"
++#define MT6797_MD1_LIVE_SMEM_NODE		"mblock-5-ccci"
++#define MT6797_MD1_LIVE_MD1_NODE		"mblock-6-ccci"
++#define MT6797_MD1_LIVE_MD3_NODE		"mblock-7-ccci"
++#define MT6797_MD1_LIVE_SMEM_BASE		0x88000000ULL
++#define MT6797_MD1_LIVE_SMEM_SIZE		0x00600000ULL
++#define MT6797_MD1_LK_IMAGE_BASE		0xb4000000ULL
++#define MT6797_MD1_LK_IMAGE_SIZE		0x08000000ULL
++#define MT6797_MD1_LIVE_MD1_BLOCK_BASE	0xb4000000ULL
++#define MT6797_MD1_LIVE_MD1_BLOCK_SIZE	0x0a000000ULL
++#define MT6797_MD1_LIVE_MD3_BLOCK_BASE	0xbe000000ULL
++#define MT6797_MD1_LIVE_MD3_BLOCK_SIZE	0x00c00000ULL
++
++
++static bool mt6797_md1_lk_handoff_image_loaded_attested;
++static DEFINE_MUTEX(mt6797_md1_lk_handoff_plan_lock);
++static struct mt6797_md1_mpu_remap_plan mt6797_md1_lk_handoff_plan;
++static struct mt6797_md1_mpu_remap_layout mt6797_md1_lk_handoff_layout;
++static bool mt6797_md1_lk_handoff_plan_attested;
++static struct mt6797_md1_lk_runtime_metadata mt6797_md1_lk_handoff_runtime;
++static struct mt6797_md3_lk_snapshot mt6797_md3_lk_handoff_snapshot;
++static struct mt6797_md1_lk_info mt6797_md3_lk_load_info;
++static struct device *mt6797_md3_lk_handoff_owner;
++static int mt6797_md3_lk_handoff_error = -ENODATA;
++
++int mt6797_md3_lk_handoff_get(struct mt6797_md3_lk_snapshot *snapshot)
++{
++	int ret;
++
++	if (!snapshot)
++		return -EINVAL;
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	ret = mt6797_md3_lk_handoff_error;
++	if (!ret)
++		*snapshot = mt6797_md3_lk_handoff_snapshot;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6797_md3_lk_handoff_get);
++
++static void mt6797_md3_lk_handoff_remove(void *data)
++{
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	if (mt6797_md3_lk_handoff_owner == data) {
++		mt6797_md3_lk_handoff_owner = NULL;
++		mt6797_md3_lk_handoff_error = -ENODATA;
++		memset(&mt6797_md3_lk_load_info, 0, sizeof(mt6797_md3_lk_load_info));
++		memset(&mt6797_md3_lk_handoff_snapshot, 0,
++		       sizeof(mt6797_md3_lk_handoff_snapshot));
++	}
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++}
++
++bool mt6797_md1_lk_handoff_image_loaded(void)
++{
++	return READ_ONCE(mt6797_md1_lk_handoff_image_loaded_attested);
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_lk_handoff_image_loaded);
++
++int mt6797_md1_lk_handoff_plan_get(struct mt6797_md1_mpu_remap_plan *plan)
++{
++	if (!plan)
++		return -EINVAL;
++
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	if (!mt6797_md1_lk_handoff_plan_attested) {
++		mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++		return -ENODATA;
++	}
++	*plan = mt6797_md1_lk_handoff_plan;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_lk_handoff_plan_get);
++
++int mt6797_md1_lk_handoff_layout_get(
++	struct mt6797_md1_mpu_remap_layout *layout)
++{
++	if (!layout)
++		return -EINVAL;
++
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	if (!mt6797_md1_lk_handoff_plan_attested) {
++		mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++		return -ENODATA;
++	}
++	*layout = mt6797_md1_lk_handoff_layout;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_lk_handoff_layout_get);
++
++int mt6797_md1_lk_handoff_runtime_get(
++	struct mt6797_md1_lk_runtime_metadata *metadata)
++{
++	if (!metadata)
++		return -EINVAL;
++
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	if (!mt6797_md1_lk_handoff_plan_attested) {
++		mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++		return -ENODATA;
++	}
++	*metadata = mt6797_md1_lk_handoff_runtime;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_lk_handoff_runtime_get);
++
++static bool mt6797_md1_phys_range_valid(u64 start, u64 size, u64 limit_start,
++					u64 limit_size)
++{
++	u64 end, limit_end;
++
++	return size && limit_size &&
++		!check_add_overflow(start, size, &end) &&
++		!check_add_overflow(limit_start, limit_size, &limit_end) &&
++		start >= limit_start && end <= limit_end;
++}
++
++static bool mt6797_md1_phys_ranges_overlap(u64 first_start, u64 first_size,
++					    u64 second_start, u64 second_size)
++{
++	u64 first_end, second_end;
++
++	return first_size && second_size &&
++		!check_add_overflow(first_start, first_size, &first_end) &&
++		!check_add_overflow(second_start, second_size, &second_end) &&
++		first_start < second_end && second_start < first_end;
++}
++
++struct mt6797_md1_live_ccci_mblock {
++	const char *name;
++	u64 base;
++	u64 size;
++	bool no_map;
++};
++
++static const struct mt6797_md1_live_ccci_mblock mt6797_md1_live_ccci_mblocks[] = {
++	{ MT6797_MD1_LIVE_SMEM_NODE, MT6797_MD1_LIVE_SMEM_BASE,
++	  MT6797_MD1_LIVE_SMEM_SIZE, true },
++	{ MT6797_MD1_LIVE_MD1_NODE, MT6797_MD1_LIVE_MD1_BLOCK_BASE,
++	  MT6797_MD1_LIVE_MD1_BLOCK_SIZE, false },
++	{ MT6797_MD1_LIVE_MD3_NODE, MT6797_MD1_LIVE_MD3_BLOCK_BASE,
++	  MT6797_MD1_LIVE_MD3_BLOCK_SIZE, false },
++};
++
++static int mt6797_md1_live_ccci_mblock_get(struct device *dev,
++			const struct mt6797_md1_live_ccci_mblock *expected,
++			struct device_node **result);
++
++static bool mt6797_md1_live_ccci_compatible_exact(struct device_node *node)
++{
++	const char *compatible;
++
++	return !of_property_read_string_index(node, "compatible", 0, &compatible) &&
++		of_property_read_string_index(node, "compatible", 1, &compatible) &&
++		!strcmp(compatible, MT6797_MD1_LIVE_CCCI_COMPAT);
++}
++
++static int mt6797_md1_require_live_ccci_table(struct device *dev, u64 start,
++						       u64 size)
++{
++	struct device_node *node;
++	struct resource resource;
++	int ret;
++
++	ret = mt6797_md1_live_ccci_mblock_get(dev,
++		&mt6797_md1_live_ccci_mblocks[0], &node);
++	if (ret)
++		return ret;
++	ret = of_address_to_resource(node, 0, &resource);
++	if (!ret)
++		ret = mt6797_md1_phys_range_valid(start, size, resource.start,
++			resource_size(&resource)) ? 0 : -ERANGE;
++	of_node_put(node);
++	if (ret)
++		return dev_err_probe(dev, ret,
++			"LK table is outside the live mblock-5-ccci no-map lease\n");
++	return 0;
++}
++
++static int mt6797_md1_live_ccci_mblock_get(struct device *dev,
++			const struct mt6797_md1_live_ccci_mblock *expected,
++			struct device_node **result)
++{
++	struct device_node *reserved, *node;
++	struct resource resource;
++
++	reserved = of_find_node_by_path("/reserved-memory");
++	if (!reserved)
++		return dev_err_probe(dev, -ENODEV, "missing /reserved-memory\n");
++	node = of_get_child_by_name(reserved, expected->name);
++	of_node_put(reserved);
++	if (!node)
++		return dev_err_probe(dev, -ENODEV,
++			"missing LK live CCCI mblock %s\n", expected->name);
++	if (strcmp(node->name, expected->name) ||
++	    !mt6797_md1_live_ccci_compatible_exact(node) ||
++	    of_property_read_bool(node, "no-map") != expected->no_map ||
++	    of_address_to_resource(node, 0, &resource) ||
++	    resource.start != expected->base ||
++	    resource_size(&resource) != expected->size) {
++		of_node_put(node);
++		return dev_err_probe(dev, -ERANGE,
++			"LK live CCCI mblock %s has invalid name/type/no-map/reg\n",
++			expected->name);
++	}
++	*result = node;
++	return 0;
++}
++
++static int mt6797_md1_validate_live_ccci_mblocks(struct device *dev,
++						 const struct mt6797_md1_lk_modem_info *md1,
++						 const struct mt6797_md1_lk_smem_layout *smem)
++{
++	struct device_node *reserved, *node, *live[ARRAY_SIZE(mt6797_md1_live_ccci_mblocks)];
++	struct resource resource;
++	unsigned int i, live_count = 0;
++	int ret = 0;
++
++	if (mt6797_md1_phys_ranges_overlap(md1->base_phys, md1->size,
++					 smem->base_phys, smem->total_size))
++		return dev_err_probe(dev, -ERANGE,
++			"LK MD1 and shared-memory regions overlap\n");
++
++	if (smem->base_phys != MT6797_MD1_LIVE_SMEM_BASE ||
++	    smem->total_size != MT6797_MD1_LIVE_SMEM_SIZE ||
++	    md1->base_phys != MT6797_MD1_LK_IMAGE_BASE ||
++	    md1->size != MT6797_MD1_LK_IMAGE_SIZE ||
++	    !mt6797_md1_phys_range_valid(md1->base_phys, md1->size,
++		MT6797_MD1_LIVE_MD1_BLOCK_BASE,
++		MT6797_MD1_LIVE_MD1_BLOCK_SIZE))
++		return dev_err_probe(dev, -ERANGE,
++			"LK ranges do not fit the authoritative live CCCI mblock contract\n");
++
++	for (i = 0; i < ARRAY_SIZE(live); i++) {
++		ret = mt6797_md1_live_ccci_mblock_get(dev,
++				&mt6797_md1_live_ccci_mblocks[i], &live[i]);
++		if (ret)
++			goto out_put_live;
++		if (i && mt6797_md1_phys_ranges_overlap(
++				mt6797_md1_live_ccci_mblocks[i - 1].base,
++				mt6797_md1_live_ccci_mblocks[i - 1].size,
++				mt6797_md1_live_ccci_mblocks[i].base,
++				mt6797_md1_live_ccci_mblocks[i].size)) {
++			ret = dev_err_probe(dev, -ERANGE,
++				"authoritative LK CCCI mblocks overlap\n");
++			of_node_put(live[i]);
++			goto out_put_live;
++		}
++	}
++
++	reserved = of_find_node_by_path("/reserved-memory");
++	if (!reserved) {
++		ret = dev_err_probe(dev, -ENODEV, "missing /reserved-memory\n");
++		goto out_put_live;
++	}
++	for_each_child_of_node(reserved, node) {
++		if (of_device_is_compatible(node, MT6797_MD1_LIVE_CCCI_COMPAT)) {
++			bool known = false;
++
++			for (i = 0; i < ARRAY_SIZE(live); i++)
++				known |= node == live[i];
++			if (!known || live_count >= ARRAY_SIZE(live)) {
++				ret = dev_err_probe(dev, -EEXIST,
++					"ambiguous LK live CCCI mblock %pOF\n", node);
++				of_node_put(node);
++				goto out_put_reserved;
++			}
++			live_count++;
++			continue;
++		}
++		if (of_device_is_compatible(node, "mediatek,reserve-memory-ccci_md1") ||
++		    of_device_is_compatible(node, "mediatek,reserve-memory-ccci_share")) {
++			ret = dev_err_probe(dev, -EEXIST,
++				"ambiguous pre-LK CCCI reservation %pOF\n", node);
++			of_node_put(node);
++			goto out_put_reserved;
++		}
++		if (of_address_to_resource(node, 0, &resource))
++			continue; /* Dynamic carve-outs are allocated around fixed leases. */
++		if (mt6797_md1_phys_ranges_overlap(md1->base_phys, md1->size,
++						 resource.start, resource_size(&resource)) ||
++		    mt6797_md1_phys_ranges_overlap(smem->base_phys,
++						 smem->total_size, resource.start,
++						 resource_size(&resource))) {
++			dev_err(dev,
++				"LK CCCI lease overlaps reserved-memory node %pOF\n", node);
++			ret = -ERANGE;
++			of_node_put(node);
++			goto out_put_reserved;
++		}
++	}
++	if (live_count != ARRAY_SIZE(live)) {
++		ret = dev_err_probe(dev, -EEXIST,
++			"incomplete LK live CCCI mblock set\n");
++		goto out_put_reserved;
++	}
++	out_put_reserved:
++	of_node_put(reserved);
++	out_put_live:
++	while (i)
++		of_node_put(live[--i]);
++	return ret;
++}
++
++
++static int mt6797_md1_get_tag(const void *table, size_t table_size,
++			      u32 tag_count, const char *name, const void **data,
++			      u32 *size)
++{
++	struct mt6797_md1_lk_tag tag;
++	int ret;
++
++	ret = mt6797_md1_lk_tag_find_v2(table, table_size, tag_count, name, &tag);
++	if (ret)
++		return ret;
++	*data = table + tag.data_offset;
++	*size = tag.data_size;
++	return 0;
++}
++
++static int runtime_metadata_show(struct seq_file *s, void *unused)
++{
++	struct mt6797_md1_lk_runtime_metadata metadata;
++	int ret;
++	const struct mt6797_md1_lk_runtime_options *options;
++
++	ret = mt6797_md1_lk_handoff_runtime_get(&metadata);
++	if (ret)
++		return ret;
++	options = &metadata.options;
++	seq_printf(s,
++		"schema=1 load_type=%u load_type_valid=%u image_type=%u "
++		"option_parse_errno=%d lk_option_gate_present=%u lk_option_gate=%d "
++		"support_option_present=%u support_option=%d capability_available=%u "
++		"capability_provenance=%s\n",
++		metadata.load_type, metadata.load_type_valid, metadata.image_type,
++		metadata.option_parse_errno, options->gate_present, options->gate,
++		options->support_present, options->support, metadata.capability_available,
++		metadata.capability_available ? "lk_override" : "unknown");
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(runtime_metadata);
++
++static int md3_metadata_show(struct seq_file *s, void *unused)
++{
++	struct mt6797_md3_lk_snapshot snapshot;
++	struct mt6797_md1_lk_info info;
++	bool captured;
++	int ret;
++	u32 i;
++
++	/* One coherent, detached copy; no pointer into cleared LK memory. */
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	captured = !!mt6797_md3_lk_handoff_owner;
++	ret = mt6797_md3_lk_handoff_error;
++	snapshot = mt6797_md3_lk_handoff_snapshot;
++	info = mt6797_md3_lk_load_info;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	seq_printf(s, "schema=2 captured=%u metadata_errno=%d execution_owned=0\n",
++		   captured, ret);
++	if (!captured)
++		return 0;
++	seq_printf(s, "lk_version=%u table_size=%u tag_count=%u load_flags=%u "
++		   "lk_errno=%d md3_load_errno=%d\n", info.version, info.table_size,
++		   info.tag_count, info.load_flags, info.error,
++		   info.md_error[MT6797_MD3_LK_INDEX]);
++	if (ret)
++		return 0;
++	seq_printf(s, "md_id=%u load_type=%u record_version=%u record_load_errno=%d "
++		   "md_base=0x%llx md_size=%u\n", snapshot.modem.md_id,
++		   snapshot.modem.md_type, snapshot.modem.version, snapshot.modem.load_error,
++		   snapshot.modem.base_phys, snapshot.modem.size);
++	seq_printf(s, "header_version=%u product_version=%u image_type=%u bind_sys_id=%u "
++		   "ext_attr=%u header_ap_md_smem_size=%u header_size=%u header_mem_size=%u "
++		   "header_image_size=%u raw_size=%u effective_size=%u\n",
++		   snapshot.header_version, get_unaligned_le32(snapshot.check_header + 16),
++		   snapshot.image_type, snapshot.check_header[168], snapshot.check_header[169],
++		   get_unaligned_le32(snapshot.check_header + 180),
++		   get_unaligned_le32(snapshot.check_header + 184), snapshot.header_mem_size,
++		   snapshot.header_image_size, snapshot.raw_image_size, snapshot.effective_image_size);
++	seq_printf(s, "smem_base=0x%llx smem_total_size=%u ap_md1_offset=%u ap_md1_size=%u "
++		   "md1_md3_offset=%u md1_md3_size=%u ap_md3_offset=%u ap_md3_size=%u\n",
++		   snapshot.smem.base_phys, snapshot.smem.total_size,
++		   snapshot.smem.ap_md1_offset, snapshot.smem.ap_md1_size,
++		   snapshot.smem.md1_md3_offset, snapshot.smem.md1_md3_size,
++		   snapshot.smem.ap_md3_offset, snapshot.smem.ap_md3_size);
++	seq_printf(s, "gate_present=%u gate=%d support_present=%u support=%d "
++		   "c2k_mode_present=%u c2k_mode=%d\n", snapshot.options.gate_present,
++		   snapshot.options.gate, snapshot.options.support_present, snapshot.options.support,
++		   snapshot.c2k_lte_mode_present, snapshot.c2k_lte_mode);
++	seq_printf(s, "mpu_errno=%d mpu_record_count=%u mpu_present_mask=0x%x\n",
++		   snapshot.mpu_error, snapshot.mpu_record_count, snapshot.mpu_present_mask);
++	for (i = 0; i < ARRAY_SIZE(snapshot.mpu); i++) {
++		const struct mt6797_md3_lk_mpu_entry *entry = &snapshot.mpu[i];
++
++		if (!(snapshot.mpu_present_mask & BIT(i)))
++			continue;
++		seq_printf(s, "mpu_region=%u start=0x%x end=0x%x permission=0x%x relate_region=%u\n",
++			   entry->region, entry->start, entry->end, entry->permission,
++			   entry->relate_region);
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(md3_metadata);
++
++static void mt6797_md1_lk_debugfs_remove(void *data)
++{
++	debugfs_remove(data);
++}
++
++static void mt6797_md1_lk_debugfs_init(struct device *dev)
++{
++	struct dentry *root;
++
++	root = debugfs_create_dir("mt6797-md1-lk-handoff", NULL);
++	if (IS_ERR(root))
++		return;
++	/* Protected debugfs removal precedes driver/module teardown. */
++	if (devm_add_action_or_reset(dev, mt6797_md1_lk_debugfs_remove, root))
++		return;
++	debugfs_create_file("runtime_metadata", 0400, root, NULL,
++			    &runtime_metadata_fops);
++	debugfs_create_file("md3_metadata", 0400, root, NULL, &md3_metadata_fops);
++}
++
++/* MD1 already checks the exact three live LK mblocks. MD3 additionally needs
++ * its own range checked against unrelated reserved-memory nodes. Failure is
++ * optional metadata failure, never an MD1 dependency or hardware transition.
++ */
++static int mt6797_md3_lk_reserved_check(void)
++{
++	struct device_node *reserved, *node;
++	struct resource resource;
++	int cells, stride, i, ret = 0;
++
++	reserved = of_find_node_by_path("/reserved-memory");
++	if (!reserved)
++		return -ENODEV;
++	for_each_child_of_node(reserved, node) {
++		if (!of_property_present(node, "reg"))
++			continue;
++		cells = of_property_count_u32_elems(node, "reg");
++		stride = of_n_addr_cells(node) + of_n_size_cells(node);
++		if (cells <= 0 || stride <= 0 || cells % stride) {
++			ret = -EINVAL;
++			goto put_child;
++		}
++		/* MD1 validated the one exact tuple of each CCCI reservation.
++		 * Never let a second, unchecked tuple hide behind that compatible.
++		 */
++		if (of_device_is_compatible(node, MT6797_MD1_LIVE_CCCI_COMPAT)) {
++			if (cells != stride) {
++				ret = -EINVAL;
++				goto put_child;
++			}
++			continue;
++		}
++		for (i = 0; i < cells / stride; i++) {
++			ret = of_address_to_resource(node, i, &resource);
++			if (ret)
++				goto put_child;
++			if (resource.end < resource.start || resource.end == U64_MAX ||
++			    !resource_size(&resource) ||
++			    mt6797_md1_phys_ranges_overlap(MT6797_MD1_LIVE_MD3_BLOCK_BASE,
++				MT6797_MD1_LIVE_MD3_BLOCK_SIZE, resource.start,
++				resource_size(&resource)) ||
++			    mt6797_md1_phys_ranges_overlap(MT6797_MD1_LIVE_SMEM_BASE,
++				MT6797_MD1_LIVE_SMEM_SIZE, resource.start,
++				resource_size(&resource))) {
++				ret = -ERANGE;
++				goto put_child;
++			}
++		}
++	}
++	goto put_parent;
++put_child:
++	of_node_put(node);
++put_parent:
++	of_node_put(reserved);
++	return ret;
++}
++
++static void mt6797_md3_lk_preserve(struct device *dev,
++		const struct mt6797_md1_lk_info *info, const void *table)
++{
++	const struct mt6797_md3_lk_contract contract = {
++		.md_base = MT6797_MD1_LIVE_MD3_BLOCK_BASE,
++		.md_size = MT6797_MD1_LIVE_MD3_BLOCK_SIZE,
++		.smem_base = MT6797_MD1_LIVE_SMEM_BASE,
++		.smem_size = MT6797_MD1_LIVE_SMEM_SIZE,
++	};
++	struct mt6797_md3_lk_snapshot snapshot = {};
++	int ret;
++
++	ret = devm_add_action_or_reset(dev, mt6797_md3_lk_handoff_remove, dev);
++	if (ret)
++		return;
++	ret = mt6797_md3_lk_snapshot_parse(info, table, info->table_size,
++					 &contract, &snapshot);
++	if (!ret)
++		ret = mt6797_md3_lk_reserved_check();
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	/* Never replace another acquisition instance, including an invalid one. */
++	if (!mt6797_md3_lk_handoff_owner) {
++		mt6797_md3_lk_handoff_snapshot = snapshot;
++		mt6797_md3_lk_load_info = *info;
++		mt6797_md3_lk_handoff_error = ret;
++		mt6797_md3_lk_handoff_owner = dev;
++	}
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++}
++
++static int mt6797_md1_lk_handoff_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *chosen;
++	struct mt6797_md1_lk_info lk_info;
++	struct mt6797_md1_lk_modem_info md1;
++	struct mt6797_md1_lk_smem_layout smem;
++	enum mt6797_md1_lk_md1_load_evidence load_evidence;
++	struct mt6797_md1_firmware_contract contract;
++	struct mt6797_md1_firmware_info firmware;
++	struct mt6797_md1_mpu_remap_layout plan_layout;
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_lk_runtime_metadata metadata = {};
++	const void *chosen_data;
++	const void *tag_data;
++	void *table;
++	u32 raw_tag_size, tag_size, header_count, raw_image_size;
++	u64 md_smem;
++	int chosen_len;
++	int ret;
++
++	if (!device_property_read_bool(dev,
++			"mediatek,experimental-md1-lk-handoff-probe") ||
++	    !device_property_read_bool(dev, "mediatek,stage-lk-handoff-read-only"))
++		return dev_err_probe(dev, -EPERM,
++			"LK probe requires read-only DT configuration\n");
++
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		return dev_err_probe(dev, -ENODEV, "missing /chosen LK hand-off\n");
++	chosen_data = of_get_property(chosen, "ccci,modem_info_v2", &chosen_len);
++	if (!chosen_data) {
++		of_node_put(chosen);
++		return dev_err_probe(dev, -ENODATA,
++			"missing ccci,modem_info_v2 LK hand-off\n");
++	}
++	ret = mt6797_md1_lk_info_parse_v2(chosen_data, chosen_len, &lk_info);
++	of_node_put(chosen);
++	if (ret)
++		return dev_err_probe(dev, ret, "invalid ccci,modem_info_v2 hand-off\n");
++	if (lk_info.error || lk_info.md_error[MT6797_MD1_LK_MD1_INDEX])
++		return dev_err_probe(dev, -EIO,
++			"LK reports global=%d MD1=%d; refusing metadata acquisition\n",
++			lk_info.error, lk_info.md_error[MT6797_MD1_LK_MD1_INDEX]);
++
++	ret = mt6797_md1_require_live_ccci_table(dev, lk_info.table_phys,
++			lk_info.table_size);
++	if (ret)
++		return ret;
++	table = memremap(lk_info.table_phys, lk_info.table_size, MEMREMAP_WB);
++	if (!table)
++		return dev_err_probe(dev, -ENOMEM, "could not map LK table read-only\n");
++
++	ret = mt6797_md1_get_tag(table, lk_info.table_size, lk_info.tag_count,
++				 "hdr_count", &tag_data, &tag_size);
++	if (ret || tag_size != MT6797_MD1_LK_HDR_COUNT_SIZE) {
++		ret = ret ?: -EMSGSIZE;
++		dev_err(dev, "invalid hdr_count LK tag\n");
++		goto out_unmap;
++	}
++	header_count = get_unaligned_le32(tag_data);
++	if (!header_count || header_count > MT6797_MD1_LK_MAX_MODEM_RECORDS) {
++		ret = -EINVAL;
++		dev_err(dev, "invalid LK modem record count %u\n", header_count);
++		goto out_unmap;
++	}
++
++	ret = mt6797_md1_get_tag(table, lk_info.table_size, lk_info.tag_count,
++				 "hdr_tbl_inf", &tag_data, &tag_size);
++	if (ret || tag_size != header_count * MT6797_MD1_LK_MODEM_INFO_SIZE) {
++		ret = ret ?: -EMSGSIZE;
++		dev_err(dev, "invalid hdr_tbl_inf LK tag\n");
++		goto out_unmap;
++	}
++	ret = mt6797_md1_lk_modem_info_find(tag_data, tag_size,
++					   MT6797_MD1_LK_MD1_INDEX, &md1);
++	if (ret || md1.load_error) {
++		ret = ret ?: -EIO;
++		dev_err(dev, "MD1 memory record is absent or reports load error\n");
++		goto out_unmap;
++	}
++	ret = mt6797_md1_lk_md1_load_evidence(&lk_info, &md1, &load_evidence);
++	if (ret) {
++		dev_err(dev,
++			"LK MD1 image was not successfully loaded (flags=%#x evidence=%u); refusing plan\n",
++			lk_info.load_flags, load_evidence);
++		goto out_unmap;
++	}
++	ret = mt6797_md1_get_tag(table, lk_info.table_size, lk_info.tag_count,
++				 "smem_layout", &tag_data, &tag_size);
++	if (ret) {
++		dev_err(dev, "missing smem_layout LK tag\n");
++		goto out_unmap;
++	}
++	ret = mt6797_md1_lk_smem_layout_parse(tag_data, tag_size, &smem);
++	if (ret) {
++		dev_err(dev, "invalid smem_layout LK tag\n");
++		goto out_unmap;
++	}
++	if (!mt6797_md1_phys_range_valid(lk_info.table_phys,
++			lk_info.table_size, smem.base_phys, smem.total_size)) {
++		ret = -ERANGE;
++		dev_err(dev, "LK table is outside the reported shared-memory layout\n");
++		goto out_unmap;
++	}
++	ret = mt6797_md1_validate_live_ccci_mblocks(dev, &md1, &smem);
++	if (ret)
++		goto out_unmap;
++
++	ret = mt6797_md1_get_tag(table, lk_info.table_size, lk_info.tag_count,
++				 "md1_chk", &tag_data, &tag_size);
++	if (ret) {
++		dev_err(dev, "missing md1_chk LK tag\n");
++		goto out_unmap;
++	}
++	ret = mt6797_md1_get_tag(table, lk_info.table_size, lk_info.tag_count,
++				 "md1img", &chosen_data, &raw_tag_size);
++	if (ret || raw_tag_size != sizeof(u32)) {
++		ret = ret ?: -EMSGSIZE;
++		dev_err(dev, "invalid md1img LK tag\n");
++		goto out_unmap;
++	}
++	raw_image_size = get_unaligned_le32(chosen_data);
++	contract = (struct mt6797_md1_firmware_contract) {
++		.md_reserved_size = md1.size,
++		.ap_md_shared_reserved_size = smem.ap_md1_size,
++		.md_to_md_shared_reserved_size = smem.md1_md3_size,
++		.raw_image_size = raw_image_size,
++	};
++	ret = mt6797_md1_firmware_validate(tag_data, tag_size, &contract, &firmware);
++	if (ret) {
++		dev_err(dev, "md1_chk rejected against LK memory contract: %d\n", ret);
++		goto out_unmap;
++	}
++	plan_layout = (struct mt6797_md1_mpu_remap_layout) {
++		.md_base = md1.base_phys,
++		.md_size = md1.size,
++		.ap_md_smem_base = smem.base_phys + smem.ap_md1_offset,
++		.ap_md_smem_size = smem.ap_md1_size,
++		.md_mpu_smem_size = smem.md1_mpu_smem_size,
++		.md1_md3_smem_base = smem.base_phys + smem.md1_md3_offset,
++		.md1_md3_smem_size = smem.md1_md3_size,
++		.lk_reported_load_complete = true,
++	};
++	ret = mt6797_md1_mpu_remap_plan_build(tag_data, tag_size, &contract,
++						     &plan_layout, &plan);
++	if (ret) {
++		dev_err(dev,
++			"source-derived MD1 RMPU/remap diagnostic plan rejected: %d; no hardware state changed\n",
++			ret);
++		goto out_unmap;
++	}
++
++	/* Refuse an unrepresentable v1 range before publishing any layout. */
++	if (plan_layout.ap_md_smem_base < plan.smem_offset_ap_to_md) {
++		ret = -ERANGE;
++		goto out_unmap;
++	}
++	md_smem = plan_layout.ap_md_smem_base - plan.smem_offset_ap_to_md;
++	if (md_smem > U32_MAX ||
++	    md_smem + plan_layout.md_mpu_smem_size - 1 > U32_MAX) {
++		ret = -ERANGE;
++		goto out_unmap;
++	}
++
++	metadata.load_type = md1.md_type;
++	metadata.load_type_valid = md1.md_type > 0 &&
++		md1.md_type <= MT6797_MD1_LK_MAX_LOAD_TYPE;
++	metadata.image_type = firmware.image_type;
++	metadata.option_parse_errno = mt6797_md1_lk_runtime_options_parse(
++		table, lk_info.table_size, lk_info.tag_count, &metadata.options);
++	if (!metadata.option_parse_errno && metadata.options.gate_present &&
++	    metadata.options.gate > 0 && metadata.options.support_present &&
++	    metadata.options.support > 0)
++		metadata.capability_available = true;
++	/* An absent or malformed option remains unknown, not a zero capability. */
++
++	dev_info(dev,
++		 "verified LK hand-off: table=%pa/0x%x MD1=%pa/0x%x smem=%pa/0x%x header=v%u platform=%s raw=0x%x; stopping before partition I/O, MPU/remap, power or reset\n",
++		 &lk_info.table_phys, lk_info.table_size, &md1.base_phys, md1.size,
++		 &smem.base_phys, smem.total_size, firmware.header_version,
++		 firmware.platform, firmware.raw_image_size);
++	dev_info(dev,
++		 "LK MD1 load evidence: flags=%#x image-loaded=%u execution=unknown; this does not grant Linux cold-start, reset, power, remap, MPU, CCIF, clock, PLL or boot-vector ownership\n",
++		 lk_info.load_flags,
++		 load_evidence == MT6797_MD1_LK_MD1_LOAD_EXECUTION_UNKNOWN);
++	dev_info(dev,
++		 "RMPU/remap diagnostic only: LK load-complete=%u, bank4=%pa offset=0x%llx; no MPU/remap register is owned or written\n",
++		 plan.lk_reported_load_complete, &plan.md_bank4_base,
++		 plan.smem_offset_ap_to_md);
++	dev_info(dev,
++		 "RMPU final regions: 11=%pa-%pa/%06x 12=%pa-%pa/%06x 13=%pa-%pa/%06x 10=%pa-%pa/%06x 14=%pa-%pa/%06x smem7=%pa-%pa/%06x\n",
++		 &plan.mpu[0].start, &plan.mpu[0].end, plan.mpu[0].access_permission,
++		 &plan.mpu[1].start, &plan.mpu[1].end, plan.mpu[1].access_permission,
++		 &plan.mpu[2].start, &plan.mpu[2].end, plan.mpu[2].access_permission,
++		 &plan.mpu[3].start, &plan.mpu[3].end, plan.mpu[3].access_permission,
++		 &plan.mpu[4].start, &plan.mpu[4].end, plan.mpu[4].access_permission,
++		 &plan.mpu[5].start, &plan.mpu[5].end, plan.mpu[5].access_permission);
++	dev_info(dev,
++		 "RMPU/remap candidate encodings: phys32 bank0=%08x/%08x bank4=%08x/%08x; kernel-emi-40000000 bank0=%08x/%08x bank4=%08x/%08x; mode unresolved, no write\n",
++		 plan.remap[MT6797_MD1_REMAP_PHYS32].bank0_map0,
++		 plan.remap[MT6797_MD1_REMAP_PHYS32].bank0_map1,
++		 plan.remap[MT6797_MD1_REMAP_PHYS32].bank4_map0,
++		 plan.remap[MT6797_MD1_REMAP_PHYS32].bank4_map1,
++		 plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank0_map0,
++		 plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank0_map1,
++		 plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank4_map0,
++		 plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank4_map1);
++	/* Optional MD3 metadata must be detached before MD1 publication allows
++	 * cold initialization to clear the LK table. It grants no C2K ownership.
++	 */
++	mt6797_md3_lk_preserve(dev, &lk_info, table);
++	/* Publish only the already-validated diagnostic plan, never an authority. */
++	mutex_lock(&mt6797_md1_lk_handoff_plan_lock);
++	mt6797_md1_lk_handoff_plan = plan;
++	mt6797_md1_lk_handoff_layout = plan_layout;
++	mt6797_md1_lk_handoff_runtime = metadata;
++	mt6797_md1_lk_handoff_plan_attested = true;
++	mutex_unlock(&mt6797_md1_lk_handoff_plan_lock);
++	/* This remains only a verified image-load attestation; execution is unknown. */
++	WRITE_ONCE(mt6797_md1_lk_handoff_image_loaded_attested, true);
++	/* Optional diagnostics cannot change the validated handoff admission. */
++	mt6797_md1_lk_debugfs_init(dev);
++out_unmap:
++	memunmap(table);
++	return ret;
++}
++
++static const struct of_device_id mt6797_md1_lk_handoff_of_match[] = {
++	{ .compatible = "mediatek,mt6797-md1-lk-handoff-probe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6797_md1_lk_handoff_of_match);
++
++static struct platform_driver mt6797_md1_lk_handoff_driver = {
++	.probe = mt6797_md1_lk_handoff_probe,
++	.driver = {
++		.name = "mt6797-md1-lk-handoff-probe",
++		.of_match_table = mt6797_md1_lk_handoff_of_match,
++	},
++};
++module_platform_driver(mt6797_md1_lk_handoff_driver);
++
++MODULE_DESCRIPTION("Fail-closed, read-only MT6797 MD1 LK hand-off probe");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-lk-handoff.c b/drivers/soc/mediatek/mt6797-md1-lk-handoff.c
+new file mode 100644
+index 000000000..c9521c30a
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-lk-handoff.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fail-closed parser for the MT6797 MD1 LK CCCI hand-off.
++ *
++ * The vendor 3.18 MT6797 implementation reads ccci,modem_info_v2 from
++ * /chosen, then maps the explicitly reported tag table. It locates md1_chk
++ * and md1img in that table rather than looking for a header in a modem
++ * partition:
++ *
++ * drivers/misc/mediatek/ccci_util/ccci_util_lib_fo.c:74-96, 295-355,
++ * 755-786, 845-889
++ *
++ * This file has no Device Tree, physical-memory, firmware, block I/O, MMIO,
++ * DMA, clock, reset, power, interrupt, CCCI, SIM or RF access. It only
++ * rejects malformed copies supplied by a separately-gated acquisition owner.
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/overflow.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define MT6797_MD1_LK_INFO_TABLE_PHYS_OFFSET	0
++#define MT6797_MD1_LK_INFO_TABLE_SIZE_OFFSET	8
++#define MT6797_MD1_LK_INFO_ERROR_OFFSET	12
++#define MT6797_MD1_LK_INFO_VERSION_OFFSET	16
++#define MT6797_MD1_LK_INFO_TAG_COUNT_OFFSET	20
++#define MT6797_MD1_LK_INFO_LOAD_FLAGS_OFFSET	24
++#define MT6797_MD1_LK_INFO_MD_ERROR_OFFSET	28
++
++#define MT6797_MD1_LK_TAG_DATA_OFFSET		64
++#define MT6797_MD1_LK_TAG_DATA_SIZE_OFFSET	68
++#define MT6797_MD1_LK_TAG_NEXT_OFFSET		72
++
++#define MT6797_MD1_LK_MODEM_INFO_BASE_OFFSET	0
++#define MT6797_MD1_LK_MODEM_INFO_SIZE_OFFSET	8
++#define MT6797_MD1_LK_MODEM_INFO_MD_ID_OFFSET	12
++#define MT6797_MD1_LK_MODEM_INFO_ERROR_OFFSET	13
++#define MT6797_MD1_LK_MODEM_INFO_TYPE_OFFSET	14
++#define MT6797_MD1_LK_MODEM_INFO_VERSION_OFFSET	15
++
++#define MT6797_MD1_LK_SMEM_BASE_OFFSET		0
++#define MT6797_MD1_LK_SMEM_AP_MD1_OFFSET	8
++#define MT6797_MD1_LK_SMEM_AP_MD1_SIZE		12
++#define MT6797_MD1_LK_SMEM_AP_MD3_OFFSET	16
++#define MT6797_MD1_LK_SMEM_AP_MD3_SIZE		20
++#define MT6797_MD1_LK_SMEM_MD1_MD3_OFFSET	24
++#define MT6797_MD1_LK_SMEM_MD1_MD3_SIZE		28
++#define MT6797_MD1_LK_SMEM_TOTAL_SIZE		32
++
++static bool mt6797_md1_lk_range_valid(u32 offset, u32 length, size_t limit)
++{
++	u32 end;
++
++	return !check_add_overflow(offset, length, &end) && end <= limit;
++}
++
++int mt6797_md1_lk_info_parse_v2(const void *data, size_t size,
++				struct mt6797_md1_lk_info *info)
++{
++	const u8 *raw = data;
++	struct mt6797_md1_lk_info candidate;
++	u32 i;
++
++	if (!raw || !info)
++		return -EINVAL;
++	if (size != MT6797_MD1_LK_INFO_V2_SIZE)
++		return -EMSGSIZE;
++
++	memset(&candidate, 0, sizeof(candidate));
++	candidate.table_phys = get_unaligned_le64(raw +
++		MT6797_MD1_LK_INFO_TABLE_PHYS_OFFSET);
++	candidate.table_size = get_unaligned_le32(raw +
++		MT6797_MD1_LK_INFO_TABLE_SIZE_OFFSET);
++	candidate.error = (s32)get_unaligned_le32(raw +
++		MT6797_MD1_LK_INFO_ERROR_OFFSET);
++	candidate.version = get_unaligned_le32(raw +
++		MT6797_MD1_LK_INFO_VERSION_OFFSET);
++	candidate.tag_count = get_unaligned_le32(raw +
++		MT6797_MD1_LK_INFO_TAG_COUNT_OFFSET);
++	candidate.load_flags = get_unaligned_le32(raw +
++		MT6797_MD1_LK_INFO_LOAD_FLAGS_OFFSET);
++	for (i = 0; i < MT6797_MD1_LK_INFO_MD_COUNT; i++)
++		candidate.md_error[i] = (s32)get_unaligned_le32(raw +
++			MT6797_MD1_LK_INFO_MD_ERROR_OFFSET + i * sizeof(u32));
++
++	if (!candidate.table_phys || !candidate.table_size ||
++	    candidate.table_size > MT6797_MD1_LK_INFO_MAX_SIZE ||
++	    candidate.version != MT6797_MD1_LK_INFO_V2_VERSION ||
++	    !candidate.tag_count ||
++	    candidate.tag_count > MT6797_MD1_LK_TAG_MAX_COUNT ||
++	    candidate.tag_count > candidate.table_size / MT6797_MD1_LK_TAG_V2_SIZE)
++		return -EINVAL;
++
++	*info = candidate;
++	return 0;
++}
++
++static int mt6797_md1_lk_tag_at(const u8 *data, size_t size, u32 offset,
++				struct mt6797_md1_lk_tag *tag, const char **tag_name)
++{
++	const u8 *raw;
++
++	if (!mt6797_md1_lk_range_valid(offset, MT6797_MD1_LK_TAG_V2_SIZE,
++				       size))
++		return -ERANGE;
++	raw = data + offset;
++	/* The vendor code treats this as a C string; require its terminator. */
++	if (strnlen(raw, MT6797_MD1_LK_TAG_NAME_SIZE) ==
++	    MT6797_MD1_LK_TAG_NAME_SIZE)
++		return -EBADMSG;
++
++	tag->data_offset = get_unaligned_le32(raw + MT6797_MD1_LK_TAG_DATA_OFFSET);
++	tag->data_size = get_unaligned_le32(raw + MT6797_MD1_LK_TAG_DATA_SIZE_OFFSET);
++	tag->next_tag_offset = get_unaligned_le32(raw + MT6797_MD1_LK_TAG_NEXT_OFFSET);
++	if (!mt6797_md1_lk_range_valid(tag->data_offset, tag->data_size, size))
++		return -ERANGE;
++	*tag_name = raw;
++	return 0;
++}
++
++int mt6797_md1_lk_tag_find_v2(const void *data, size_t size, u32 tag_count,
++			      const char *name, struct mt6797_md1_lk_tag *tag)
++{
++	const u8 *raw = data;
++	const char *tag_name;
++	struct mt6797_md1_lk_tag current;
++	u32 offset = 0;
++	u32 i;
++	int ret;
++
++	if (!raw || !name || !tag || !tag_count ||
++	    tag_count > MT6797_MD1_LK_TAG_MAX_COUNT ||
++	    size > MT6797_MD1_LK_INFO_MAX_SIZE ||
++	    strnlen(name, MT6797_MD1_LK_TAG_NAME_SIZE) ==
++		MT6797_MD1_LK_TAG_NAME_SIZE)
++		return -EINVAL;
++
++	for (i = 0; i < tag_count; i++) {
++		ret = mt6797_md1_lk_tag_at(raw, size, offset, &current, &tag_name);
++		if (ret)
++			return ret;
++		if (!strcmp(tag_name, name)) {
++			*tag = current;
++			return 0;
++		}
++		if (i + 1 == tag_count)
++			break;
++		if (!mt6797_md1_lk_range_valid(current.next_tag_offset,
++					       MT6797_MD1_LK_TAG_V2_SIZE, size))
++			return -ERANGE;
++		offset = current.next_tag_offset;
++	}
++
++	return -ENOENT;
++}
++
++int mt6797_md1_lk_modem_info_find(const void *data, size_t size, u8 md_id,
++				   struct mt6797_md1_lk_modem_info *info)
++{
++	const u8 *raw = data;
++	struct mt6797_md1_lk_modem_info candidate;
++	u32 i;
++
++	if (!raw || !info || md_id >= MT6797_MD1_LK_INFO_MD_COUNT ||
++	    !size || size % MT6797_MD1_LK_MODEM_INFO_SIZE ||
++	    size / MT6797_MD1_LK_MODEM_INFO_SIZE > MT6797_MD1_LK_INFO_MD_COUNT)
++		return -EINVAL;
++
++	for (i = 0; i < size / MT6797_MD1_LK_MODEM_INFO_SIZE; i++) {
++		const u8 *entry = raw + i * MT6797_MD1_LK_MODEM_INFO_SIZE;
++
++		if (entry[MT6797_MD1_LK_MODEM_INFO_MD_ID_OFFSET] != md_id)
++			continue;
++		memset(&candidate, 0, sizeof(candidate));
++		candidate.base_phys = get_unaligned_le64(entry +
++			MT6797_MD1_LK_MODEM_INFO_BASE_OFFSET);
++		candidate.size = get_unaligned_le32(entry +
++			MT6797_MD1_LK_MODEM_INFO_SIZE_OFFSET);
++		candidate.md_id = entry[MT6797_MD1_LK_MODEM_INFO_MD_ID_OFFSET];
++		candidate.load_error = entry[MT6797_MD1_LK_MODEM_INFO_ERROR_OFFSET];
++		candidate.md_type = entry[MT6797_MD1_LK_MODEM_INFO_TYPE_OFFSET];
++		candidate.version = entry[MT6797_MD1_LK_MODEM_INFO_VERSION_OFFSET];
++		if (!candidate.base_phys || !candidate.size)
++			return -EINVAL;
++		*info = candidate;
++		return 0;
++	}
++
++	return -ENOENT;
++}
++
++int mt6797_md1_lk_smem_layout_parse(const void *data, size_t size,
++					    struct mt6797_md1_lk_smem_layout *layout)
++{
++	const u8 *raw = data;
++	struct mt6797_md1_lk_smem_layout candidate;
++	u32 ap1_end, ap3_end, mpu_end;
++	u64 physical_end;
++
++	if (!raw || !layout)
++		return -EINVAL;
++	if (size != MT6797_MD1_LK_SMEM_LAYOUT_SIZE)
++		return -EMSGSIZE;
++
++	memset(&candidate, 0, sizeof(candidate));
++	candidate.base_phys = get_unaligned_le64(raw + MT6797_MD1_LK_SMEM_BASE_OFFSET);
++	candidate.ap_md1_offset = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_AP_MD1_OFFSET);
++	candidate.ap_md1_size = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_AP_MD1_SIZE);
++	candidate.ap_md3_offset = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_AP_MD3_OFFSET);
++	candidate.ap_md3_size = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_AP_MD3_SIZE);
++	candidate.md1_md3_offset = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_MD1_MD3_OFFSET);
++	candidate.md1_md3_size = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_MD1_MD3_SIZE);
++	candidate.total_size = get_unaligned_le32(raw + MT6797_MD1_LK_SMEM_TOTAL_SIZE);
++	if (!candidate.base_phys || !candidate.total_size || !candidate.ap_md1_size ||
++	    check_add_overflow(candidate.base_phys, (u64)candidate.total_size,
++			       &physical_end) ||
++	    !mt6797_md1_lk_range_valid(candidate.ap_md1_offset,
++					 candidate.ap_md1_size, candidate.total_size) ||
++	    !mt6797_md1_lk_range_valid(candidate.ap_md3_offset,
++					 candidate.ap_md3_size, candidate.total_size) ||
++	    !mt6797_md1_lk_range_valid(candidate.md1_md3_offset,
++					 candidate.md1_md3_size, candidate.total_size))
++		return -ERANGE;
++
++	/* Public runtime v1 covers AP1 followed by MD1/MD3, never AP3. */
++	if (check_add_overflow(candidate.ap_md1_offset, candidate.ap_md1_size,
++			       &ap1_end) ||
++	    check_add_overflow(candidate.ap_md3_offset, candidate.ap_md3_size,
++			       &ap3_end) ||
++	    (candidate.md1_md3_size && candidate.md1_md3_offset != ap1_end) ||
++	    check_add_overflow(candidate.ap_md1_size, candidate.md1_md3_size,
++			       &candidate.md1_mpu_smem_size) ||
++	    check_add_overflow(candidate.ap_md1_offset, candidate.md1_mpu_smem_size,
++			       &mpu_end) || mpu_end > candidate.total_size ||
++	    (candidate.ap_md3_size && candidate.ap_md3_offset < mpu_end &&
++	     candidate.ap_md1_offset < ap3_end))
++		return -ERANGE;
++
++	*layout = candidate;
++	return 0;
++}
++
++int mt6797_md1_lk_md1_load_evidence(
++	const struct mt6797_md1_lk_info *lk_info,
++	const struct mt6797_md1_lk_modem_info *md1,
++	enum mt6797_md1_lk_md1_load_evidence *evidence)
++{
++	if (!lk_info || !md1 || !evidence ||
++	    md1->md_id != MT6797_MD1_LK_MD1_INDEX)
++		return -EINVAL;
++
++	/*
++	 * LK records the flag after image-load success, but platform configuration
++	 * can still fail afterwards.  Any global or MD1 error wins over the flag.
++	 */
++	if (lk_info->error || lk_info->md_error[MT6797_MD1_LK_MD1_INDEX] ||
++	    md1->load_error) {
++		*evidence = MT6797_MD1_LK_MD1_LOAD_FAILED;
++		return -EIO;
++	}
++
++	if (!(lk_info->load_flags & MT6797_MD1_LK_MD1_LOAD_FLAG)) {
++		*evidence = MT6797_MD1_LK_MD1_LOAD_NONE;
++		return -ENODATA;
++	}
++
++	/*
++	 * Nothing in this hand-off identifies whether LK later released the boot
++	 * vector.  Deliberately preserve that missing state as an explicit result.
++	 */
++	*evidence = MT6797_MD1_LK_MD1_LOAD_EXECUTION_UNKNOWN;
++	return 0;
++}
++
++int mt6797_md1_lk_runtime_options_parse(const void *data, size_t size,
++				      u32 tag_count,
++				      struct mt6797_md1_lk_runtime_options *options)
++{
++	struct mt6797_md1_lk_runtime_options candidate = {};
++	struct mt6797_md1_lk_tag tag;
++	const char *name;
++	const u8 *raw = data;
++	u32 i, offset = 0;
++	bool support_seen = false;
++	int ret, support_error = 0;
++
++	if (!raw || !options || !tag_count ||
++	    size > MT6797_MD1_LK_INFO_MAX_SIZE ||
++	    tag_count > MT6797_MD1_LK_TAG_MAX_COUNT ||
++	    tag_count > size / MT6797_MD1_LK_TAG_V2_SIZE)
++		return -EINVAL;
++
++	for (i = 0; i < tag_count; i++) {
++		ret = mt6797_md1_lk_tag_at(raw, size, offset, &tag, &name);
++		if (ret)
++			return ret;
++		if (!strcmp(name, "opt_using_lk_val")) {
++			if (candidate.gate_present)
++				return -EEXIST;
++			if (tag.data_size != sizeof(u32))
++				return -EMSGSIZE;
++			candidate.gate = (s32)get_unaligned_le32(raw + tag.data_offset);
++			candidate.gate_present = true;
++		} else if (!strcmp(name, "opt_md1_support")) {
++			if (support_seen)
++				support_error = -EEXIST;
++			else if (tag.data_size != sizeof(u32))
++				support_error = -EMSGSIZE;
++			else {
++				candidate.support = (s32)get_unaligned_le32(raw +
++								    tag.data_offset);
++				candidate.support_present = true;
++			}
++			support_seen = true;
++		}
++		if (i + 1 < tag_count)
++			offset = tag.next_tag_offset;
++	}
++
++	/* LK only selects this option after a valid positive override gate. */
++	if (support_error) {
++		if (candidate.gate_present && candidate.gate > 0)
++			return support_error;
++		/* An unused malformed/ambiguous tag supplies no diagnostic scalar. */
++		candidate.support = 0;
++		candidate.support_present = false;
++	}
++
++	*options = candidate;
++	return 0;
++}
+diff --git a/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan-kunit-test.c
+new file mode 100644
+index 000000000..725bcdb58
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan-kunit-test.c
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hardware-free tests for the MT6797 MD1 RMPU/remap diagnostic plan. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/module.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define MD1_PLAN_MD_SIZE	0x0a000000
++#define MD1_PLAN_SHARED_SIZE	0x00600000
++#define MD1_PLAN_RAW_SIZE	0x00100000
++
++static const struct mt6797_md1_firmware_contract mt6797_md1_plan_contract = {
++	.md_reserved_size = MD1_PLAN_MD_SIZE,
++	.ap_md_shared_reserved_size = MD1_PLAN_SHARED_SIZE,
++	.md_to_md_shared_reserved_size = MD1_PLAN_SHARED_SIZE,
++	.raw_image_size = MD1_PLAN_RAW_SIZE,
++};
++
++static const struct mt6797_md1_mpu_remap_layout mt6797_md1_plan_layout = {
++	.md_base = 0xb4000000,
++	.md_size = MD1_PLAN_MD_SIZE,
++	.ap_md_smem_base = 0x88000000,
++	.ap_md_smem_size = MD1_PLAN_SHARED_SIZE,
++	.lk_reported_load_complete = true,
++};
++
++static void mt6797_md1_plan_make_header(u8 *header)
++{
++	u8 region;
++
++	memset(header, 0, MT6797_MD1_CHECK_HEADER_V6_SIZE);
++	memcpy(header, MT6797_MD1_CHECK_HEADER_MAGIC,
++	       MT6797_MD1_CHECK_HEADER_MAGIC_SIZE);
++	put_unaligned_le32(6, header + MT6797_MD1_CHECK_HEADER_VERSION_OFFSET);
++	put_unaligned_le32(2, header + MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET);
++	put_unaligned_le32(9, header + MT6797_MD1_CHECK_HEADER_IMAGE_TYPE_OFFSET);
++	header[MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET] = 1;
++	put_unaligned_le32(MD1_PLAN_MD_SIZE,
++			   header + MT6797_MD1_CHECK_HEADER_MEM_SIZE_OFFSET);
++	put_unaligned_le32(MD1_PLAN_RAW_SIZE,
++			   header + MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET);
++	put_unaligned_le32(MT6797_MD1_DSP_ON_EMI_DISABLED,
++			   header + MT6797_MD1_CHECK_HEADER_DSP_OFFSET);
++	put_unaligned_le32(5, header + MT6797_MD1_CHECK_HEADER_REGION_COUNT_OFFSET);
++	for (region = 0; region < MT6797_MD1_MPU_PLAN_HEADER_ENTRIES; region++) {
++		put_unaligned_le32(region * MD1_PLAN_RAW_SIZE, header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			region * MT6797_MD1_CHECK_HEADER_REGION_STRIDE);
++		put_unaligned_le32(MD1_PLAN_RAW_SIZE, header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			region * MT6797_MD1_CHECK_HEADER_REGION_STRIDE + sizeof(u32));
++	}
++	/* Invalid nibbles select the vendor default-permission table. */
++	put_unaligned_le32(0xffffffff,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET);
++	put_unaligned_le32(0xffffffff,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 4);
++	put_unaligned_le32(0xffffffff,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 8);
++	put_unaligned_le32(0x00100000,
++			   header + MT6797_MD1_CHECK_HEADER_V6_AP_SMEM_OFFSET);
++	put_unaligned_le32(0x00200000,
++			   header + MT6797_MD1_CHECK_HEADER_V6_MD_TO_MD_SMEM_OFFSET);
++	put_unaligned_le32(MT6797_MD1_CHECK_HEADER_V6_SIZE,
++			   header + MT6797_MD1_CHECK_HEADER_V6_SIZE - sizeof(u32));
++}
++
++static int mt6797_md1_plan_build(const void *header,
++				 struct mt6797_md1_mpu_remap_plan *plan)
++{
++	return mt6797_md1_mpu_remap_plan_build(header,
++		MT6797_MD1_CHECK_HEADER_V6_SIZE, &mt6797_md1_plan_contract,
++		&mt6797_md1_plan_layout, plan);
++}
++
++static void mt6797_md1_plan_builds_final_vendor_targets(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_mpu_remap_plan plan;
++
++	mt6797_md1_plan_make_header(header);
++	/* Valid nibbles override AP, MD1 and MDHW only for header region zero. */
++	put_unaligned_le32(0xfffffff1,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET);
++	put_unaligned_le32(0xfffffff2,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 4);
++	put_unaligned_le32(0xfffffff3,
++			   header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 8);
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_plan_build(header, &plan), 0);
++	KUNIT_EXPECT_EQ(test, plan.mpu[0].emi_mpu_region, 11);
++	KUNIT_EXPECT_EQ(test, plan.mpu[1].emi_mpu_region, 12);
++	KUNIT_EXPECT_EQ(test, plan.mpu[2].emi_mpu_region, 13);
++	KUNIT_EXPECT_EQ(test, plan.mpu[3].emi_mpu_region, 10);
++	KUNIT_EXPECT_EQ(test, plan.mpu[4].emi_mpu_region, 14);
++	KUNIT_EXPECT_EQ(test, plan.mpu[0].start, 0xb4000000ULL);
++	KUNIT_EXPECT_EQ(test, plan.mpu[0].end, 0xb40fffffULL);
++	KUNIT_EXPECT_EQ(test, plan.mpu[0].access_permission, 0x76db51U);
++	KUNIT_EXPECT_EQ(test, plan.mpu[MT6797_MD1_MPU_SHARED_ENTRY].emi_mpu_region,
++			7);
++	KUNIT_EXPECT_EQ(test, plan.mpu[MT6797_MD1_MPU_SHARED_ENTRY].start,
++			0x88000000ULL);
++	KUNIT_EXPECT_EQ(test, plan.mpu[MT6797_MD1_MPU_SHARED_ENTRY].end,
++			0x885fffffULL);
++	KUNIT_EXPECT_EQ(test,
++		plan.mpu[MT6797_MD1_MPU_SHARED_ENTRY].access_permission, 0xb6d140U);
++	KUNIT_EXPECT_EQ(test, plan.md_bank4_base, 0x88000000ULL);
++	KUNIT_EXPECT_EQ(test, plan.smem_offset_ap_to_md, 0x48000000ULL);
++	KUNIT_EXPECT_EQ(test, plan.remap[MT6797_MD1_REMAP_PHYS32].bank0_map0,
++			0xbbb9b7b5U);
++	KUNIT_EXPECT_EQ(test, plan.remap[MT6797_MD1_REMAP_PHYS32].bank0_map1,
++			0xc3c1bfbdU);
++	KUNIT_EXPECT_EQ(test, plan.remap[MT6797_MD1_REMAP_PHYS32].bank4_map0,
++			0x8f8d8b89U);
++	KUNIT_EXPECT_EQ(test, plan.remap[MT6797_MD1_REMAP_PHYS32].bank4_map1,
++			0x97959391U);
++	KUNIT_EXPECT_EQ(test,
++		plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank0_map0,
++		0x7b797775U);
++	KUNIT_EXPECT_EQ(test,
++		plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank0_map1,
++		0x83817f7dU);
++	KUNIT_EXPECT_EQ(test,
++		plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank4_map0,
++		0x4f4d4b49U);
++	KUNIT_EXPECT_EQ(test,
++		plan.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000].bank4_map1,
++		0x57555351U);
++}
++
++static void mt6797_md1_plan_rejects_empty_header_region_atomically(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_mpu_remap_plan original;
++
++	mt6797_md1_plan_make_header(header);
++	put_unaligned_le32(0, header + MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++		2 * MT6797_MD1_CHECK_HEADER_REGION_STRIDE + sizeof(u32));
++	memset(&plan, 0xa5, sizeof(plan));
++	original = plan;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_plan_build(header, &plan), -ENODATA);
++	KUNIT_EXPECT_EQ(test, memcmp(&plan, &original, sizeof(plan)), 0);
++}
++
++static void mt6797_md1_plan_rejects_remap_window_outside_32bit(struct kunit *test)
++{
++	u8 header[MT6797_MD1_CHECK_HEADER_V6_SIZE];
++	struct mt6797_md1_mpu_remap_layout layout = mt6797_md1_plan_layout;
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_mpu_remap_plan original;
++
++	mt6797_md1_plan_make_header(header);
++	layout.md_base = 0xf2000000;
++	memset(&plan, 0x5a, sizeof(plan));
++	original = plan;
++	KUNIT_EXPECT_EQ(test,
++		mt6797_md1_mpu_remap_plan_build(header, sizeof(header),
++			&mt6797_md1_plan_contract, &layout, &plan), -ERANGE);
++	KUNIT_EXPECT_EQ(test, memcmp(&plan, &original, sizeof(plan)), 0);
++}
++
++static struct kunit_case mt6797_md1_mpu_remap_plan_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_plan_builds_final_vendor_targets),
++	KUNIT_CASE(mt6797_md1_plan_rejects_empty_header_region_atomically),
++	KUNIT_CASE(mt6797_md1_plan_rejects_remap_window_outside_32bit),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_mpu_remap_plan_test_suite = {
++	.name = "mt6797-md1-mpu-remap-plan",
++	.test_cases = mt6797_md1_mpu_remap_plan_test_cases,
++};
++
++kunit_test_suite(mt6797_md1_mpu_remap_plan_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan.c b/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan.c
+new file mode 100644
+index 000000000..aa41b65bd
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-mpu-remap-plan.c
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6797 MD1 RMPU/remap diagnostic plan.
++ *
++ * The MT6797 vendor CCCI implementation describes MD1 header regions
++ * 0..4 as EMI regions 11, 12, 13, 10 and 14, and the AP/MD shared-memory
++ * region as EMI region 7.  Its staged first pass temporarily uses a special
++ * region-2 permission, then the second pass applies the check-header value.
++ * This library records the complete target only.  The separate fence applies
++ * its initial and stage-one subsets in vendor order.  It intentionally performs no
++ * MMIO and cannot be used to release or start MD1.
++ *
++ * Source contract:
++ *   gemini-linux-kernel-3.18/drivers/misc/mediatek/eccci/mt6797/
++ *     ccci_platform.c:71-79, 127-178, 380-415, 487-497, 507-614, 666-838
++ *   gemini-linux-kernel-3.18/drivers/misc/mediatek/include/mt-plat/
++ *     mt6797/include/mach/emi_mpu.h:103-109, 278-283
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/overflow.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define MT6797_MD1_MPU_GRANULE				0x10000ULL
++#define MT6797_MD1_KERNEL_EMI_BASE			0x40000000ULL
++
++enum mt6797_md1_emi_permission {
++	MT6797_MD1_EMI_NO_PROTECTION = 0,
++	MT6797_MD1_EMI_SEC_R_NSEC_R = 4,
++	MT6797_MD1_EMI_FORBIDDEN = 5,
++};
++
++static const u8 mt6797_md1_header_to_emi_region[] = {
++	11, 12, 13, 10, 14,
++};
++
++/* D0(AP) through D7(MDHW), copied from vendor MPU_ATTR_DEFAULT. */
++static const u8 mt6797_md1_default_permissions[][8] = {
++	/* check-header region 0 -> EMI region 11 */
++	{ 4, 4, 5, 5, 5, 5, 5, 4 },
++	/* check-header region 1 -> EMI region 12 */
++	{ 4, 0, 5, 5, 5, 5, 5, 4 },
++	/* check-header region 2 -> EMI region 13 */
++	{ 4, 4, 5, 5, 5, 5, 5, 0 },
++	/* check-header region 3 -> EMI region 10 */
++	{ 4, 0, 5, 5, 5, 5, 5, 0 },
++	/* check-header region 4 -> EMI region 14 */
++	{ 4, 0, 5, 5, 5, 5, 5, 4 },
++};
++
++static u32 mt6797_md1_pack_permissions(const u8 domains[8])
++{
++	return ((u32)domains[7] << 21) | ((u32)domains[6] << 18) |
++		((u32)domains[5] << 15) | ((u32)domains[4] << 12) |
++		((u32)domains[3] << 9) | ((u32)domains[2] << 6) |
++		((u32)domains[1] << 3) | domains[0];
++}
++
++static u32 mt6797_md1_header_permission(const u8 *header, u8 region)
++{
++	u8 domains[8];
++	u32 value;
++
++	memcpy(domains, mt6797_md1_default_permissions[region], sizeof(domains));
++
++	/*
++	 * The vendor parser takes only AP(D0), MD1(D1), and MDHW(D7) from
++	 * domain_attr[0], [1], and [2], respectively.  Any value above
++	 * FORBIDDEN falls back to the corresponding default.
++	 */
++	value = (get_unaligned_le32(header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET) >>
++		 (region * 4)) & 0xf;
++	if (value <= MT6797_MD1_EMI_FORBIDDEN)
++		domains[0] = value;
++	value = (get_unaligned_le32(header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 4) >>
++		 (region * 4)) & 0xf;
++	if (value <= MT6797_MD1_EMI_FORBIDDEN)
++		domains[1] = value;
++	value = (get_unaligned_le32(header + MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET + 8) >>
++		 (region * 4)) & 0xf;
++	if (value <= MT6797_MD1_EMI_FORBIDDEN)
++		domains[7] = value;
++
++	return mt6797_md1_pack_permissions(domains);
++}
++
++static int mt6797_md1_plan_region(u64 base, u32 limit, u32 offset, u32 size,
++				  struct mt6797_md1_mpu_plan_entry *entry)
++{
++	u32 end_offset;
++	u64 start, end, rounded_end;
++
++	/* The vendor subtracts one after rounding; never model an empty range. */
++	if (!size)
++		return -ENODATA;
++	if (check_add_overflow(offset, size, &end_offset) || end_offset > limit)
++		return -ERANGE;
++	if (check_add_overflow(base, (u64)offset, &start) ||
++	    check_add_overflow(start, (u64)size, &end) ||
++	    check_add_overflow(end, MT6797_MD1_MPU_GRANULE - 1, &rounded_end))
++		return -EOVERFLOW;
++
++	entry->start = start;
++	entry->end = round_down(rounded_end, MT6797_MD1_MPU_GRANULE) - 1;
++	return 0;
++}
++
++static int mt6797_md1_remap_pair(u64 des, u32 *map0, u32 *map1)
++{
++	u64 last;
++	u32 first, second;
++
++	if (check_add_overflow(des, MT6797_MD1_REMAP_WINDOW_SIZE - 1, &last) ||
++	    last > U32_MAX)
++		return -ERANGE;
++
++	first = (((des >> 24) | 0x1) & 0xff) |
++		((((des + MT6797_MD1_REMAP_SLOT_SIZE) >> 16) | BIT(8)) & 0xff00) |
++		((((des + 2 * MT6797_MD1_REMAP_SLOT_SIZE) >> 8) | BIT(16)) & 0xff0000) |
++		((((des + 3 * MT6797_MD1_REMAP_SLOT_SIZE) >> 0) | BIT(24)) & 0xff000000);
++	second = ((((des + 4 * MT6797_MD1_REMAP_SLOT_SIZE) >> 24) | 0x1) & 0xff) |
++		((((des + 5 * MT6797_MD1_REMAP_SLOT_SIZE) >> 16) | BIT(8)) & 0xff00) |
++		((((des + 6 * MT6797_MD1_REMAP_SLOT_SIZE) >> 8) | BIT(16)) & 0xff0000) |
++		((((des + 7 * MT6797_MD1_REMAP_SLOT_SIZE) >> 0) | BIT(24)) & 0xff000000);
++	*map0 = first;
++	*map1 = second;
++	return 0;
++}
++
++static int mt6797_md1_remap_values(u64 md_base, u64 smem_base,
++				   struct mt6797_md1_remap_values *values)
++{
++	int ret;
++
++	ret = mt6797_md1_remap_pair(md_base, &values->bank0_map0,
++				    &values->bank0_map1);
++	if (ret)
++		return ret;
++	return mt6797_md1_remap_pair(smem_base, &values->bank4_map0,
++				    &values->bank4_map1);
++}
++
++int mt6797_md1_mpu_remap_plan_build(const void *data, size_t header_size,
++	const struct mt6797_md1_firmware_contract *contract,
++	const struct mt6797_md1_mpu_remap_layout *layout,
++	struct mt6797_md1_mpu_remap_plan *plan)
++{
++	const u8 *header = data;
++	struct mt6797_md1_mpu_remap_plan result;
++	u64 bank4_base;
++	u8 region;
++	int ret;
++
++	if (!header || !contract || !layout || !plan || !layout->md_base ||
++	    !layout->md_size || !layout->ap_md_smem_base ||
++	    !layout->ap_md_smem_size || layout->md_size != contract->md_reserved_size ||
++	    layout->ap_md_smem_size != contract->ap_md_shared_reserved_size ||
++	    layout->md_base < MT6797_MD1_KERNEL_EMI_BASE ||
++	    (layout->md_base & (MT6797_MD1_MPU_GRANULE - 1)) ||
++	    (layout->ap_md_smem_base & (MT6797_MD1_MPU_GRANULE - 1)))
++		return -EINVAL;
++
++	memset(&result, 0, sizeof(result));
++	ret = mt6797_md1_firmware_validate(header, header_size, contract,
++					    &result.firmware);
++	if (ret)
++		return ret;
++
++	for (region = 0; region < MT6797_MD1_MPU_PLAN_HEADER_ENTRIES; region++) {
++		struct mt6797_md1_mpu_plan_entry *entry = &result.mpu[region];
++		u32 offset = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			region * MT6797_MD1_CHECK_HEADER_REGION_STRIDE);
++		u32 size = get_unaligned_le32(header +
++			MT6797_MD1_CHECK_HEADER_REGION_OFFSET +
++			region * MT6797_MD1_CHECK_HEADER_REGION_STRIDE + sizeof(u32));
++
++		ret = mt6797_md1_plan_region(layout->md_base, layout->md_size,
++					     offset, size, entry);
++		if (ret)
++			return ret;
++		entry->emi_mpu_region = mt6797_md1_header_to_emi_region[region];
++		entry->check_header_region = region;
++		entry->access_permission = mt6797_md1_header_permission(header, region);
++	}
++
++	ret = mt6797_md1_plan_region(layout->ap_md_smem_base,
++				     layout->ap_md_smem_size, 0,
++				     layout->ap_md_smem_size,
++				     &result.mpu[MT6797_MD1_MPU_SHARED_ENTRY]);
++	if (ret)
++		return ret;
++	result.mpu[MT6797_MD1_MPU_SHARED_ENTRY].emi_mpu_region = 7;
++	result.mpu[MT6797_MD1_MPU_SHARED_ENTRY].check_header_region = U8_MAX;
++	result.mpu[MT6797_MD1_MPU_SHARED_ENTRY].access_permission =
++		mt6797_md1_pack_permissions((const u8[]) { 0, 0, 5, 0, 5, 5, 5, 5 });
++
++	/* Public ccci_platform.c: region 9 admits AP clearing and MD1/MD3.
++	 * Unlike AP-MD1 region 7, vendor programs this even with LK loading.
++	 * Publish only the exact contiguous, granule-aligned reservation.
++	 */
++	if (layout->md1_md3_smem_size) {
++		u64 ap_end, shared_end;
++
++		if (layout->md1_md3_smem_size != contract->md_to_md_shared_reserved_size ||
++		    (layout->md1_md3_smem_size & (MT6797_MD1_MPU_GRANULE - 1)) ||
++		    (layout->md1_md3_smem_base & (MT6797_MD1_MPU_GRANULE - 1)) ||
++		    check_add_overflow(layout->ap_md_smem_base,
++			(u64)layout->ap_md_smem_size, &ap_end) ||
++		    ap_end != layout->md1_md3_smem_base ||
++		    check_add_overflow(ap_end, (u64)layout->md1_md3_smem_size,
++			&shared_end) ||
++		    shared_end - layout->ap_md_smem_base != layout->md_mpu_smem_size)
++			return -ERANGE;
++		ret = mt6797_md1_plan_region(layout->md1_md3_smem_base,
++			layout->md1_md3_smem_size, 0, layout->md1_md3_smem_size,
++			&result.md1_md3_smem);
++		if (ret)
++			return ret;
++		result.md1_md3_smem.emi_mpu_region = 9;
++		result.md1_md3_smem.check_header_region = U8_MAX;
++		result.md1_md3_smem.access_permission =
++			mt6797_md1_pack_permissions((const u8[]) { 0, 0, 5, 5, 5, 0, 5, 5 });
++	} else if (layout->md1_md3_smem_base) {
++		return -EINVAL;
++	}
++
++	bank4_base = round_down(layout->ap_md_smem_base, MT6797_MD1_REMAP_SLOT_SIZE);
++	if (bank4_base < MT6797_MD1_KERNEL_EMI_BASE)
++		return -ERANGE;
++	result.md_bank4_base = bank4_base;
++	result.smem_offset_ap_to_md = bank4_base - MT6797_MD1_KERNEL_EMI_BASE;
++
++	ret = mt6797_md1_remap_values(layout->md_base, bank4_base,
++				       &result.remap[MT6797_MD1_REMAP_PHYS32]);
++	if (ret)
++		return ret;
++	ret = mt6797_md1_remap_values(layout->md_base - MT6797_MD1_KERNEL_EMI_BASE,
++				       bank4_base - MT6797_MD1_KERNEL_EMI_BASE,
++				       &result.remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000]);
++	if (ret)
++		return ret;
++
++	result.lk_reported_load_complete = layout->lk_reported_load_complete;
++	*plan = result;
++	return 0;
++}
+diff --git a/drivers/soc/mediatek/mt6797-md3-lk-handoff.c b/drivers/soc/mediatek/mt6797-md3-lk-handoff.c
+new file mode 100644
+index 000000000..ab7108768
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md3-lk-handoff.c
+@@ -0,0 +1,359 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Optional MD3 image metadata, acquired before MD1 clears the LK tag table.
++ * Wire definitions: public MT6797 ccci_util_lib_fo.c and mt_ccci_common.h.
++ * No MMIO, memory mapping, power, reset, firmware loading or modem response.
++ */
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/kernel.h>
++#include <linux/overflow.h>
++#include <linux/soc/mediatek/mt6797-md3-lk-handoff.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++enum md3_tag {
++	MD3_COUNT, MD3_TABLE, MD3_SMEM, MD3_CHECK, MD3_IMAGE,
++	MD3_GATE, MD3_SUPPORT, MD3_C2K_MODE, MD3_MPU, MD3_TAGS,
++};
++
++static const char * const mt6797_md3_tag_names[MD3_TAGS] = {
++	"hdr_count", "hdr_tbl_inf", "smem_layout", "md3_chk", "md3img",
++	"opt_using_lk_val", "opt_md3_support", "opt_c2k_lte_mode",
++	"md_mpu_inf",
++};
++
++/* Exact f4988d74 MT6797 LK defaults. ROM/RW are secure-locked, shared
++ * regions are not. These are LK handoff values, not the later kernel's
++ * alternative D3 permissions for AP3. Re-SET of locked ROM/RW is forbidden.
++ */
++#define MD3_LK_FORBIDDEN_COMMON ((5U << 21) | (5U << 18) | (5U << 12) | \
++			       (5U << 9) | (5U << 6))
++#define MD3_LK_ROM_RW (BIT(26) | MD3_LK_FORBIDDEN_COMMON | (5U << 3) | 4U)
++#define MD3_LK_AP3 (MD3_LK_FORBIDDEN_COMMON | (5U << 3))
++#define MD3_LK_INTER MD3_LK_FORBIDDEN_COMMON
++
++static int mt6797_md3_mpu_expected(const struct mt6797_md3_lk_snapshot *s,
++				 struct mt6797_md3_lk_mpu_entry expected[4])
++{
++	u64 base = s->modem.base_phys;
++	u64 ap3 = s->smem.base_phys + s->smem.ap_md3_offset;
++	u64 inter = s->smem.base_phys + s->smem.md1_md3_offset;
++	u32 rom = s->header_image_size, ram = s->header_mem_size;
++
++	/* The retained v1 LK assistant uses these header sizes for MPU, even
++	 * though the kernel v1 firmware loader ignores them for image copying.
++	 * Admit the exact aligned, whole reservation case only.
++	 */
++	if (s->modem.base_phys > U32_MAX || s->smem.base_phys > U32_MAX ||
++	    !rom || rom >= ram || ram != s->modem.size ||
++	    ((base | rom | ram | ap3 | inter | s->smem.ap_md3_size |
++	      s->smem.md1_md3_size) & 0xffff) ||
++	    !s->smem.ap_md3_size || !s->smem.md1_md3_size ||
++	    base + ram > U32_MAX || ap3 + s->smem.ap_md3_size > U32_MAX ||
++	    inter + s->smem.md1_md3_size != ap3)
++		return -ERANGE;
++	expected[0] = (struct mt6797_md3_lk_mpu_entry) {
++		ap3, ap3 + s->smem.ap_md3_size - 1, 8, MD3_LK_AP3, 0 };
++	expected[1] = (struct mt6797_md3_lk_mpu_entry) {
++		inter, inter + s->smem.md1_md3_size - 1, 9, MD3_LK_INTER, 0 };
++	expected[2] = (struct mt6797_md3_lk_mpu_entry) {
++		base, base + rom - 1, 16, MD3_LK_ROM_RW, 0 };
++	expected[3] = (struct mt6797_md3_lk_mpu_entry) {
++		base + rom, base + ram - 1, 17, MD3_LK_ROM_RW, 0 };
++	return 0;
++}
++
++static int mt6797_md3_mpu_parse(const u8 *data, u32 bytes,
++			      struct mt6797_md3_lk_snapshot *out)
++{
++	static const u32 regions[] = { 8, 9, 16, 17 };
++	struct mt6797_md3_lk_mpu_entry expected[4], entry, records[4] = {};
++	u32 seen = 0, selected = 0, i, j;
++	int ret;
++
++	if (!bytes)
++		return -ENOENT;
++	/* LK caps the complete MD1+MD3 table at sixteen 20-byte records. The
++	 * md_mpu_num tag has a pointer/value bug there; use this tag's length.
++	 */
++	if (bytes % 20 || bytes > 16 * 20)
++		return -EMSGSIZE;
++	for (i = 0; i < bytes; i += 20) {
++		entry.start = get_unaligned_le32(data + i);
++		entry.end = get_unaligned_le32(data + i + 4);
++		entry.region = get_unaligned_le32(data + i + 8);
++		entry.permission = get_unaligned_le32(data + i + 12);
++		entry.relate_region = get_unaligned_le32(data + i + 16);
++		if (entry.region > 31)
++			return -ERANGE;
++		if (seen & BIT(entry.region))
++			return -EEXIST;
++		seen |= BIT(entry.region);
++		for (j = 0; j < ARRAY_SIZE(regions); j++) {
++			if (entry.region != regions[j])
++				continue;
++			records[j] = entry;
++			selected |= BIT(j);
++		}
++	}
++	/* Preserve the actual unambiguous records even when the expected LK
++	 * policy does not match. No hardware ownership follows from this copy.
++	 * Structural errors above publish neither partial nor duplicate data.
++	 */
++	out->mpu_record_count = bytes / 20;
++	out->mpu_present_mask = selected;
++	memcpy(out->mpu, records, sizeof(records));
++	if (selected != 15)
++		return -ENODATA;
++	ret = mt6797_md3_mpu_expected(out, expected);
++	if (ret)
++		return ret;
++	if (memcmp(records, expected, sizeof(records)))
++		return -EUCLEAN;
++	return 0;
++}
++
++int mt6797_md3_lk_memory_attest(const struct mt6797_md3_lk_snapshot *s,
++			      const u32 banks[4], u32 lock)
++{
++	struct mt6797_md3_lk_mpu_entry expected[4];
++	u64 bases[2];
++	u32 mode, bank, word, slot, value;
++	bool match;
++	int ret;
++
++	if (!s || !banks)
++		return -EINVAL;
++	if (s->mpu_error)
++		return s->mpu_error;
++	if (!(lock & BIT(17)))
++		return -EUCLEAN;
++	ret = mt6797_md3_mpu_expected(s, expected);
++	if (ret)
++		return ret;
++	if (memcmp(expected, s->mpu, sizeof(expected)))
++		return -EUCLEAN;
++	bases[0] = s->modem.base_phys;
++	bases[1] = s->smem.base_phys + s->smem.md1_md3_offset;
++	/* Exact LK's two DDR branches, both banks must choose the same one.
++	 * Kernel fallback's invalid slots differ and are not adopted as LK.
++	 */
++	for (mode = 0; mode < 2; mode++) {
++		match = true;
++		for (bank = 0; bank < 2; bank++) {
++			u64 base = bases[bank];
++
++			if (mode) {
++				if (base < 0x40000000ULL)
++					return -ERANGE;
++				base -= 0x40000000ULL;
++			}
++			if (base + 0xe000000ULL > U32_MAX)
++				return -ERANGE;
++			for (word = 0; word < 2; word++) {
++				value = 0;
++				for (slot = 0; slot < 4; slot++)
++					value |= ((((base + (word * 4 + slot) *
++						     0x2000000ULL) >> 24) | 1) & 0xff) <<
++						 (slot * 8);
++				if (banks[bank * 2 + word] != value)
++					match = false;
++			}
++		}
++		if (match)
++			return 0;
++	}
++	return -EUCLEAN;
++}
++EXPORT_SYMBOL_GPL(mt6797_md3_lk_memory_attest);
++
++static bool mt6797_md3_range(u32 offset, u32 size, size_t limit)
++{
++	u32 end;
++
++	return !check_add_overflow(offset, size, &end) && end <= limit;
++}
++
++static bool mt6797_md3_overlap(u32 a, u32 as, u32 b, u32 bs)
++{
++	return (u64)a < (u64)b + bs && (u64)b < (u64)a + as;
++}
++
++/* Full bounded walk: reject duplicate relevant tags, repeated/overlapping
++ * link headers and payload aliases. Unknown tags remain supported. Walking
++ * prior links avoids a large stack bitmap; LK caps the entire table at 64 KiB.
++ */
++static int mt6797_md3_tags(const u8 *table, size_t size, u32 count,
++			 struct mt6797_md1_lk_tag tags[MD3_TAGS])
++{
++	u32 i, j, offset = 0, prior, payload, bytes;
++	unsigned int seen = 0;
++	const u8 *tag;
++
++	for (i = 0; i < count; i++) {
++		if (!mt6797_md3_range(offset, MT6797_MD1_LK_TAG_V2_SIZE, size))
++			return -ERANGE;
++		prior = 0;
++		for (j = 0; j < i; j++) {
++			if (mt6797_md3_overlap(offset, MT6797_MD1_LK_TAG_V2_SIZE,
++					       prior, MT6797_MD1_LK_TAG_V2_SIZE))
++				return -ELOOP;
++			prior = get_unaligned_le32(table + prior + 72);
++		}
++		tag = table + offset;
++		if (strnlen(tag, MT6797_MD1_LK_TAG_NAME_SIZE) == MT6797_MD1_LK_TAG_NAME_SIZE)
++			return -EBADMSG;
++		payload = get_unaligned_le32(tag + 64);
++		bytes = get_unaligned_le32(tag + 68);
++		if (!mt6797_md3_range(payload, bytes, size))
++			return -ERANGE;
++		for (j = 0; j < MD3_TAGS; j++) {
++			if (strcmp(tag, mt6797_md3_tag_names[j]))
++				continue;
++			if (seen & BIT(j))
++				return -EEXIST;
++			seen |= BIT(j);
++			tags[j].data_offset = payload;
++			tags[j].data_size = bytes;
++		}
++		offset = get_unaligned_le32(tag + 72);
++	}
++	if ((seen & GENMASK(MD3_IMAGE, MD3_COUNT)) != GENMASK(MD3_IMAGE, MD3_COUNT))
++		return -ENOENT;
++	for (i = 0; i < MD3_TAGS; i++) {
++		if (!(seen & BIT(i)))
++			continue;
++		if (!tags[i].data_size)
++			return -EMSGSIZE;
++		for (j = 0; j < i; j++)
++			if ((seen & BIT(j)) && mt6797_md3_overlap(tags[i].data_offset,
++				tags[i].data_size, tags[j].data_offset, tags[j].data_size))
++				return -EINVAL;
++		offset = 0;
++		for (j = 0; j < count; j++) {
++			if (mt6797_md3_overlap(tags[i].data_offset, tags[i].data_size,
++					       offset, MT6797_MD1_LK_TAG_V2_SIZE))
++				return -EINVAL;
++			offset = get_unaligned_le32(table + offset + 72);
++		}
++	}
++	return 0;
++}
++
++int mt6797_md3_lk_snapshot_parse(const struct mt6797_md1_lk_info *info,
++	const void *table, size_t size,
++	const struct mt6797_md3_lk_contract *contract,
++	struct mt6797_md3_lk_snapshot *snapshot)
++{
++	struct mt6797_md1_lk_tag tags[MD3_TAGS] = {};
++	struct mt6797_md3_lk_snapshot out = {};
++	const u8 *raw = table, *records, *header;
++	u64 end, smem_end, ap3_base, inter_end;
++	u32 count, ids = 0, i;
++	int ret;
++
++	if (!info || !raw || !contract || !snapshot ||
++	    !size || size != info->table_size || size > MT6797_MD1_LK_INFO_MAX_SIZE ||
++	    info->version != MT6797_MD1_LK_INFO_V2_VERSION || !info->tag_count ||
++	    info->tag_count > size / MT6797_MD1_LK_TAG_V2_SIZE)
++		return -EINVAL;
++	if (info->error || info->md_error[MT6797_MD3_LK_INDEX])
++		return -EIO;
++	if (!(info->load_flags & BIT(MT6797_MD3_LK_INDEX)))
++		return -ENODATA;
++	if (!contract->md_base || !contract->smem_base ||
++	    !contract->md_size || !contract->smem_size ||
++	    check_add_overflow(contract->md_base, (u64)contract->md_size, &end) ||
++	    check_add_overflow(contract->smem_base, (u64)contract->smem_size, &smem_end) ||
++	    (contract->md_base < smem_end && contract->smem_base < end))
++		return -ERANGE;
++	ret = mt6797_md3_tags(raw, size, info->tag_count, tags);
++	if (ret)
++		return ret;
++	if (tags[MD3_COUNT].data_size != sizeof(u32) ||
++	    tags[MD3_IMAGE].data_size != sizeof(u32) ||
++	    tags[MD3_CHECK].data_size != MT6797_MD3_CHECK_HEADER_SIZE)
++		return -EMSGSIZE;
++	count = get_unaligned_le32(raw + tags[MD3_COUNT].data_offset);
++	if (!count || count > MT6797_MD1_LK_INFO_MD_COUNT ||
++	    tags[MD3_TABLE].data_size != count * MT6797_MD1_LK_MODEM_INFO_SIZE)
++		return -EMSGSIZE;
++	records = raw + tags[MD3_TABLE].data_offset;
++	for (i = 0; i < count; i++) {
++		u8 id = records[i * MT6797_MD1_LK_MODEM_INFO_SIZE + 12];
++
++		if (id >= MT6797_MD1_LK_INFO_MD_COUNT || (ids & BIT(id)))
++			return -EEXIST;
++		ids |= BIT(id);
++	}
++	ret = mt6797_md1_lk_modem_info_find(records, tags[MD3_TABLE].data_size,
++					 MT6797_MD3_LK_INDEX, &out.modem);
++	if (ret)
++		return ret;
++	if (out.modem.load_error)
++		return -EIO;
++	if (out.modem.base_phys != contract->md_base || out.modem.size != contract->md_size)
++		return -ERANGE;
++	/* Exact board firmware: MD_SYS3 binds 3, legacy 3G/C2K load type 2. */
++	if (out.modem.md_type != 2)
++		return -EOPNOTSUPP;
++	ret = mt6797_md1_lk_smem_layout_parse(raw + tags[MD3_SMEM].data_offset,
++					   tags[MD3_SMEM].data_size, &out.smem);
++	if (ret)
++		return ret;
++	if (out.smem.base_phys != contract->smem_base ||
++	    out.smem.total_size != contract->smem_size ||
++	    !out.smem.ap_md3_size || !out.smem.md1_md3_size)
++		return -ERANGE;
++	ap3_base = out.smem.base_phys + out.smem.ap_md3_offset;
++	inter_end = out.smem.base_phys + out.smem.md1_md3_offset + out.smem.md1_md3_size;
++	if (ap3_base != inter_end ||
++	    ((contract->md_base | contract->md_size | ap3_base | out.smem.ap_md3_size |
++	      out.smem.md1_md3_offset | out.smem.md1_md3_size) & 0xffff))
++		return -ERANGE;
++	header = raw + tags[MD3_CHECK].data_offset;
++	if (memcmp(header, "CHECK_HEADER", 12) ||
++	    get_unaligned_le32(header + 184) != MT6797_MD3_CHECK_HEADER_SIZE ||
++	    memcmp(header + 24, "MT6797", 6) ||
++	    strnlen(header + 24, 16) == 16 || header[168] != 3)
++		return -EBADMSG;
++	out.header_version = get_unaligned_le32(header + 12);
++	out.image_type = get_unaligned_le32(header + 20);
++	if ((out.header_version != 1 && out.header_version != 2) || out.image_type != 2)
++		return -EOPNOTSUPP;
++	out.raw_image_size = get_unaligned_le32(raw + tags[MD3_IMAGE].data_offset);
++	out.header_mem_size = get_unaligned_le32(header + 172);
++	out.header_image_size = get_unaligned_le32(header + 176);
++	if (out.raw_image_size < MT6797_MD3_CHECK_HEADER_SIZE ||
++	    out.raw_image_size > out.modem.size)
++		return -ERANGE;
++	out.effective_image_size = out.raw_image_size;
++	/* Public v1 loader deliberately ignores the v2-only size fields. */
++	if (out.header_version == 2) {
++		if (!out.header_mem_size || out.header_mem_size > out.modem.size ||
++		    out.header_image_size > out.raw_image_size)
++			return -ERANGE;
++		if (out.header_image_size)
++			out.effective_image_size = out.header_image_size;
++	}
++	for (i = MD3_GATE; i <= MD3_C2K_MODE; i++)
++		if (tags[i].data_size && tags[i].data_size != sizeof(u32))
++			return -EMSGSIZE;
++	if (tags[MD3_GATE].data_size) {
++		out.options.gate_present = true;
++		out.options.gate = (s32)get_unaligned_le32(raw + tags[MD3_GATE].data_offset);
++	}
++	if (tags[MD3_SUPPORT].data_size) {
++		out.options.support_present = true;
++		out.options.support = (s32)get_unaligned_le32(raw + tags[MD3_SUPPORT].data_offset);
++	}
++	if (tags[MD3_C2K_MODE].data_size) {
++		out.c2k_lte_mode_present = true;
++		out.c2k_lte_mode = (s32)get_unaligned_le32(raw + tags[MD3_C2K_MODE].data_offset);
++	}
++	memcpy(out.check_header, header, sizeof(out.check_header));
++	out.mpu_error = mt6797_md3_mpu_parse(raw + tags[MD3_MPU].data_offset,
++					 tags[MD3_MPU].data_size, &out);
++	*snapshot = out;
++	return 0;
++}
+diff --git a/include/linux/soc/mediatek/mt6797-md1-firmware.h b/include/linux/soc/mediatek/mt6797-md1-firmware.h
+new file mode 100644
+index 000000000..45c28c965
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-firmware.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 firmware hand-off validation.
++ *
++ * The value-only helpers validate either an extracted check-header or the
++ * complete request_firmware() file shape used by the vendor fallback loader.
++ * They do not acquire firmware, map modem memory, or start MD1.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_FIRMWARE_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_FIRMWARE_H
++
++#include <linux/types.h>
++#include <linux/stddef.h>
++
++#define MT6797_MD1_CHECK_HEADER_MAGIC	"CHECK_HEADER"
++#define MT6797_MD1_CHECK_HEADER_MAGIC_SIZE	12
++
++/*
++ * These wire sizes come from the MT6797 3.18 CCCI check-header definitions.
++ * v3 and v4 deliberately have the same 284-byte wire shape; MT6797 MD1
++ * requires v4 or newer before the vendor programs its RMPU information.
++ */
++#define MT6797_MD1_CHECK_HEADER_V34_SIZE	284
++#define MT6797_MD1_CHECK_HEADER_V5_SIZE	344
++#define MT6797_MD1_CHECK_HEADER_V6_SIZE	512
++
++#define MT6797_MD1_CHECK_HEADER_VERSION_OFFSET	12
++#define MT6797_MD1_CHECK_HEADER_PRODUCT_OFFSET	16
++#define MT6797_MD1_CHECK_HEADER_IMAGE_TYPE_OFFSET	20
++#define MT6797_MD1_CHECK_HEADER_PLATFORM_OFFSET	24
++#define MT6797_MD1_CHECK_HEADER_PLATFORM_SIZE	16
++#define MT6797_MD1_CHECK_HEADER_BIND_SYS_OFFSET	168
++#define MT6797_MD1_CHECK_HEADER_MEM_SIZE_OFFSET	172
++#define MT6797_MD1_CHECK_HEADER_IMAGE_SIZE_OFFSET	176
++#define MT6797_MD1_CHECK_HEADER_DSP_OFFSET		184
++#define MT6797_MD1_CHECK_HEADER_DSP_SIZE_OFFSET	188
++#define MT6797_MD1_CHECK_HEADER_REGION_COUNT_OFFSET	192
++#define MT6797_MD1_CHECK_HEADER_REGION_OFFSET		196
++#define MT6797_MD1_CHECK_HEADER_REGION_STRIDE		8
++#define MT6797_MD1_CHECK_HEADER_REGION_MAX		8
++#define MT6797_MD1_CHECK_HEADER_DOMAIN_ATTR_OFFSET	260
++/* v5's arm7_img_offset/size follow v4's four domain attributes. */
++#define MT6797_MD1_CHECK_HEADER_ARM7_OFFSET		276
++#define MT6797_MD1_CHECK_HEADER_ARM7_SIZE_OFFSET	280
++/* v6's padding_blk[8] ends at 348; its two shared-memory sizes follow. */
++#define MT6797_MD1_CHECK_HEADER_V6_AP_SMEM_OFFSET	348
++#define MT6797_MD1_CHECK_HEADER_V6_MD_TO_MD_SMEM_OFFSET	352
++
++#define MT6797_MD1_DSP_ON_EMI_DISABLED	0xcdcdcdaa
++#define MT6797_MD1_MAX_IMAGE_TYPE		22
++
++/* Optional 512-byte MediaTek partition-image wrapper accepted by the BSP. */
++#define MT6797_MD1_IMAGE_WRAPPER_MAGIC		0x58881688U
++#define MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC	0x58891689U
++#define MT6797_MD1_IMAGE_WRAPPER_SIZE		512U
++#define MT6797_MD1_IMAGE_WRAPPER_DSIZE_OFFSET	4U
++#define MT6797_MD1_IMAGE_WRAPPER_EXT_MAGIC_OFFSET	44U
++#define MT6797_MD1_IMAGE_WRAPPER_HEADER_SIZE_OFFSET	48U
++
++/*
++ * Values in this contract must come from one coherent, read-only boot-loader
++ * hand-off and partition acquisition.  A zero value means that the contract
++ * is incomplete and validation must fail.
++ */
++struct mt6797_md1_firmware_contract {
++	u32 md_reserved_size;
++	u32 ap_md_shared_reserved_size;
++	u32 md_to_md_shared_reserved_size;
++	u32 raw_image_size;
++};
++
++struct mt6797_md1_firmware_info {
++	u32 header_size;
++	u32 header_version;
++	u32 product_version;
++	u32 image_type;
++	u32 md_memory_size;
++	u32 raw_image_size;
++	u32 dsp_offset;
++	u32 dsp_size;
++	u32 arm7_offset;
++	u32 arm7_size;
++	u32 ap_md_smem_size;
++	u32 md_to_md_smem_size;
++	u8 bind_sys_id;
++	u8 region_count;
++	/* A bounded copy of the fixed 16-byte wire identity, not a policy match. */
++	char platform[MT6797_MD1_CHECK_HEADER_PLATFORM_SIZE + 1];
++	bool dsp_on_emi;
++	bool has_arm7;
++	bool has_v6_shared_memory;
++};
++
++/* Validated offsets into one immutable request_firmware() byte array. */
++struct mt6797_md1_firmware_image {
++	struct mt6797_md1_firmware_info info;
++	size_t payload_offset;
++	size_t payload_size;
++	size_t check_header_offset;
++};
++
++int mt6797_md1_firmware_validate(const void *header, size_t header_size,
++				 const struct mt6797_md1_firmware_contract *contract,
++				 struct mt6797_md1_firmware_info *info);
++
++/*
++ * Strip the optional vendor wrapper without interpreting the payload.  This is
++ * shared by the MD, DSP and ARM7 loaders; malformed wrappers fail closed.
++ */
++int mt6797_md1_firmware_payload(const void *data, size_t size,
++				 size_t *payload_offset, size_t *payload_size);
++
++/* Locate the trailing CHECK_HEADER and bind md_img_size to the payload. */
++int mt6797_md1_firmware_image_validate(const void *data, size_t size,
++			 const struct mt6797_md1_firmware_contract *contract,
++			 struct mt6797_md1_firmware_image *image);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_FIRMWARE_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h b/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
+new file mode 100644
+index 000000000..b95309fa9
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-lk-handoff.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Validation of the MT6797 MD1 LK CCCI hand-off metadata.
++ *
++ * No function in this header maps physical memory or accesses a block device.
++ * A caller must first establish that an acquired byte range belongs to the
++ * CCCI reserved-memory resource identified by LK and Device Tree.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_LK_HANDOFF_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_LK_HANDOFF_H
++
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++#define MT6797_MD1_LK_INFO_V2_VERSION		2
++#define MT6797_MD1_LK_INFO_MAX_SIZE		0x10000
++#define MT6797_MD1_LK_INFO_MD_COUNT		4
++/* sizeof(ccci_lk_info_t_v2): 44 bytes of fields plus native 64-bit padding. */
++#define MT6797_MD1_LK_INFO_V2_SIZE		48
++
++#define MT6797_MD1_LK_TAG_NAME_SIZE		64
++#define MT6797_MD1_LK_TAG_V2_SIZE		76
++#define MT6797_MD1_LK_TAG_MAX_COUNT \
++	(MT6797_MD1_LK_INFO_MAX_SIZE / MT6797_MD1_LK_TAG_V2_SIZE)
++
++#define MT6797_MD1_LK_MODEM_INFO_SIZE		24
++#define MT6797_MD1_LK_SMEM_LAYOUT_SIZE	40
++
++/* LK uses MD_SYS1 == 0 internally, while its firmware header binds SYS1 as 1. */
++#define MT6797_MD1_LK_MD1_INDEX		0
++#define MT6797_MD1_LK_MD1_LOAD_FLAG		(1U << MT6797_MD1_LK_MD1_INDEX)
++
++struct mt6797_md1_mpu_remap_plan;
++struct mt6797_md1_mpu_remap_layout;
++
++struct mt6797_md1_lk_info {
++	u64 table_phys;
++	u32 table_size;
++	s32 error;
++	u32 version;
++	u32 tag_count;
++	u32 load_flags;
++	s32 md_error[MT6797_MD1_LK_INFO_MD_COUNT];
++};
++
++struct mt6797_md1_lk_tag {
++	u32 data_offset;
++	u32 data_size;
++	u32 next_tag_offset;
++};
++
++struct mt6797_md1_lk_modem_info {
++	u64 base_phys;
++	u32 size;
++	u8 md_id;
++	s8 load_error;
++	u8 md_type;
++	u8 version;
++};
++
++struct mt6797_md1_lk_smem_layout {
++	u64 base_phys;
++	u32 ap_md1_offset;
++	u32 ap_md1_size;
++	u32 ap_md3_offset;
++	u32 ap_md3_size;
++	u32 md1_md3_offset;
++	u32 md1_md3_size;
++	u32 total_size;
++	/* Derived contiguous AP1 + MD1/MD3 span, not another LK wire field. */
++	u32 md1_mpu_smem_size;
++};
++
++/* Public MD_LOAD_TYPE: legacy 1..7, UBIN 8..21. */
++#define MT6797_MD1_LK_MAX_LOAD_TYPE	21
++
++struct mt6797_md1_lk_runtime_options {
++	s32 gate;
++	s32 support;
++	bool gate_present;
++	bool support_present;
++};
++
++/* Only scalar metadata from the validated table; no table/header lifetime. */
++struct mt6797_md1_lk_runtime_metadata {
++	struct mt6797_md1_lk_runtime_options options;
++	u32 load_type;
++	u32 image_type;
++	int option_parse_errno;
++	bool load_type_valid;
++	bool capability_available;
++};
++
++/* No board default or image-derived capability is selected by these helpers. */
++int mt6797_md1_lk_runtime_options_parse(const void *data, size_t size,
++				      u32 tag_count,
++				      struct mt6797_md1_lk_runtime_options *options);
++
++/*
++ * The LK v2 load flag is evidence only that LK completed its MD1 image-load
++ * step.  It is not a power, reset, clock, MPU, remap, CCIF, transport, or
++ * boot-vector state.  In particular, NONE and LOADED_EXECUTION_UNKNOWN never
++ * grant Linux authority to perform a cold start or to release MD1.
++ */
++enum mt6797_md1_lk_md1_load_evidence {
++	MT6797_MD1_LK_MD1_LOAD_NONE,
++	MT6797_MD1_LK_MD1_LOAD_FAILED,
++	MT6797_MD1_LK_MD1_LOAD_EXECUTION_UNKNOWN,
++};
++
++/*
++ * Published only by the separately-gated probe after it has validated the
++ * fixed LK v2 table, MD1 record, check header, CCCI carve-outs and diagnostic
++ * plan. It is still image-load evidence, never an MD execution/ownership bit.
++ */
++bool mt6797_md1_lk_handoff_image_loaded(void);
++
++/*
++ * Copy the plan only after the separately gated probe has fully validated LK
++ * table/header/carve-out inputs. This is source-derived diagnostic data, not
++ * a hardware readback or MPU/remap ownership transfer.
++ */
++int mt6797_md1_lk_handoff_plan_get(struct mt6797_md1_mpu_remap_plan *plan);
++
++/*
++ * Copy the exact MD1 and AP-shared-memory ranges that the read-only probe
++ * already checked against LK's live CCCI mblocks. This remains diagnostic
++ * source data, never a mapping, lease, DMA, or MMIO ownership transfer.
++ */
++int mt6797_md1_lk_handoff_layout_get(struct mt6797_md1_mpu_remap_layout *layout);
++
++/* Copy scalar runtime inputs under the same validated-plan publication lock. */
++int mt6797_md1_lk_handoff_runtime_get(
++	struct mt6797_md1_lk_runtime_metadata *metadata);
++
++/*
++ * LK exposes ccci,modem_info_v2 as native little-endian bytes, not standard
++ * Device Tree cells. The 3.18 MT6797 consumer memcpy()s this exact wire
++ * structure before mapping its table. This parser accepts only that v2 form.
++ */
++int mt6797_md1_lk_info_parse_v2(const void *data, size_t size,
++				struct mt6797_md1_lk_info *info);
++
++/*
++ * Validate the linked v2 tag table and find one named item. The returned
++ * offsets remain relative to @data; this routine never dereferences physical
++ * addresses and never copies an item's payload.
++ */
++int mt6797_md1_lk_tag_find_v2(const void *data, size_t size, u32 tag_count,
++			       const char *name, struct mt6797_md1_lk_tag *tag);
++
++int mt6797_md1_lk_modem_info_find(const void *data, size_t size, u8 md_id,
++					   struct mt6797_md1_lk_modem_info *info);
++int mt6797_md1_lk_smem_layout_parse(const void *data, size_t size,
++					    struct mt6797_md1_lk_smem_layout *layout);
++
++/*
++ * Classify just the MD1 load evidence contained in a parsed v2 hand-off and
++ * its hdr_tbl_inf record.  Returns 0 only for a successful image load, but
++ * even then sets EXECUTION_UNKNOWN.  Returns -ENODATA when LK did not load
++ * MD1 and -EIO when LK or the MD1 record reports a load error.
++ */
++int mt6797_md1_lk_md1_load_evidence(
++	const struct mt6797_md1_lk_info *lk_info,
++	const struct mt6797_md1_lk_modem_info *md1,
++	enum mt6797_md1_lk_md1_load_evidence *evidence);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_LK_HANDOFF_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h b/include/linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h
+new file mode 100644
+index 000000000..845f5ac8b
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 RMPU/remap diagnostic plan.
++ *
++ * This is a pure calculation library.  It neither discovers nor maps a
++ * resource, and it has no register-write API.  In particular, an LK report
++ * that its MD1 image loaded successfully is evidence of a completed load,
++ * not evidence that Linux owns (or may rewrite) the EMI MPU or remap state.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_MPU_REMAP_PLAN_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_MPU_REMAP_PLAN_H
++
++#include <linux/soc/mediatek/mt6797-md1-firmware.h>
++#include <linux/types.h>
++
++#define MT6797_MD1_MPU_PLAN_HEADER_ENTRIES	5
++#define MT6797_MD1_MPU_PLAN_ENTRIES		6
++#define MT6797_MD1_MPU_SHARED_ENTRY		5
++
++#define MT6797_MD1_REMAP_SLOT_SIZE		0x02000000ULL
++#define MT6797_MD1_REMAP_WINDOW_SIZE		(8 * MT6797_MD1_REMAP_SLOT_SIZE)
++
++/* These are offsets within the MT6797 infracfg AO resource, not addresses. */
++#define MT6797_MD1_BANK0_MAP0_OFFSET		0x300
++#define MT6797_MD1_BANK0_MAP1_OFFSET		0x304
++#define MT6797_MD1_BANK4_MAP0_OFFSET		0x310
++#define MT6797_MD1_BANK4_MAP1_OFFSET		0x314
++
++/* The two source-selected vendor address transformations. */
++enum mt6797_md1_remap_mode {
++	MT6797_MD1_REMAP_PHYS32,
++	MT6797_MD1_REMAP_KERNEL_EMI_40000000,
++	MT6797_MD1_REMAP_MODE_COUNT,
++};
++
++/* A physical LK layout, independently validated against reserved memory. */
++struct mt6797_md1_mpu_remap_layout {
++	u64 md_base;
++	u32 md_size;
++	u64 ap_md_smem_base;
++	u32 ap_md_smem_size;
++	/* Runtime v1 reservation extent only; grants no MD3 execution authority. */
++	u32 md_mpu_smem_size;
++	u64 md1_md3_smem_base;
++	u32 md1_md3_smem_size;
++
++	/*
++	 * This is copied into diagnostics only.  It must never be interpreted as
++	 * permission to alter protection or remap registers.
++	 */
++	bool lk_reported_load_complete;
++};
++
++struct mt6797_md1_mpu_plan_entry {
++	u64 start;
++	u64 end;
++	u32 access_permission;
++	u8 emi_mpu_region;
++	u8 check_header_region;
++};
++
++struct mt6797_md1_remap_values {
++	u32 bank0_map0;
++	u32 bank0_map1;
++	u32 bank4_map0;
++	u32 bank4_map1;
++};
++
++struct mt6797_md1_mpu_remap_plan {
++	struct mt6797_md1_firmware_info firmware;
++	struct mt6797_md1_mpu_plan_entry mpu[MT6797_MD1_MPU_PLAN_ENTRIES];
++	/* Separate region 9; never covered by the MD1 LK-lock skip. */
++	struct mt6797_md1_mpu_plan_entry md1_md3_smem;
++	struct mt6797_md1_remap_values remap[MT6797_MD1_REMAP_MODE_COUNT];
++	u64 md_bank4_base;
++	u64 smem_offset_ap_to_md;
++	bool lk_reported_load_complete;
++};
++
++int mt6797_md1_mpu_remap_plan_build(const void *header, size_t header_size,
++	const struct mt6797_md1_firmware_contract *contract,
++	const struct mt6797_md1_mpu_remap_layout *layout,
++	struct mt6797_md1_mpu_remap_plan *plan);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_MPU_REMAP_PLAN_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md3-lk-handoff.h b/include/linux/soc/mediatek/mt6797-md3-lk-handoff.h
+new file mode 100644
+index 000000000..4ee43fd77
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md3-lk-handoff.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD3_LK_HANDOFF_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD3_LK_HANDOFF_H
++
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++
++#define MT6797_MD3_LK_INDEX 2
++#define MT6797_MD3_CHECK_HEADER_SIZE 188
++
++/* Public LK mpu_cfg_t: four relevant records copied before SMEM clearing. */
++struct mt6797_md3_lk_mpu_entry {
++	u32 start, end, region, permission, relate_region;
++};
++
++struct mt6797_md3_lk_contract {
++	u64 md_base;
++	u32 md_size;
++	u64 smem_base;
++	u32 smem_size;
++};
++
++/* Detached image-load metadata only. No execution, power, MPU/remap or
++ * transport authority. In particular, this does not advertise runtime C2K.
++ * v1 header mem_size/md_img_size fields are hints: the public loader uses
++ * the LK reservation/raw size instead, and the retained MD3 image needs it.
++ */
++struct mt6797_md3_lk_snapshot {
++	struct mt6797_md1_lk_modem_info modem;
++	struct mt6797_md1_lk_smem_layout smem;
++	struct mt6797_md1_lk_runtime_options options;
++	/* Raw md3img tag: LK emits header md_img_size, not container dsize. */
++	u32 raw_image_size;
++	u32 header_version;
++	u32 image_type;
++	u32 header_mem_size;
++	u32 header_image_size;
++	u32 effective_image_size;
++	s32 c2k_lte_mode;
++	bool c2k_lte_mode_present;
++	int mpu_error;
++	u32 mpu_record_count;
++	u32 mpu_present_mask;
++	/* Ordered AP3(8), intermodem(9), ROM(16), RW(17). */
++	struct mt6797_md3_lk_mpu_entry mpu[4];
++	u8 check_header[MT6797_MD3_CHECK_HEADER_SIZE];
++};
++
++/* Caller first proves table and contract are LK-reserved memory. All errors
++ * leave output unchanged. No addresses are dereferenced by this parser.
++ */
++int mt6797_md3_lk_snapshot_parse(const struct mt6797_md1_lk_info *info,
++	const void *table, size_t size,
++	const struct mt6797_md3_lk_contract *contract,
++	struct mt6797_md3_lk_snapshot *snapshot);
++
++/* The existing LK acquisition owner preserves this before MD1 clears SMEM.
++ * Missing/invalid MD3 is reported here and never prevents normal MD1 boot.
++ * The caller receives an owned copy with no pointer into cleared LK memory.
++ */
++int mt6797_md3_lk_handoff_get(struct mt6797_md3_lk_snapshot *snapshot);
++
++/* Real locked remap observation plus detached, exact LK MPU records. This
++ * mirrors LK handoff adoption, not secure-MPU register readback or a SET.
++ * The hardware owner must additionally verify unchanged native region 9.
++ */
++int mt6797_md3_lk_memory_attest(const struct mt6797_md3_lk_snapshot *snapshot,
++			      const u32 banks[4], u32 lock);
++
++
++#endif
+-- 
+2.43.0
+

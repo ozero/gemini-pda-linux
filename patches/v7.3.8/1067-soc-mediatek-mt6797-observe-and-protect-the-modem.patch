@@ -1,0 +1,2454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] soc: mediatek: mt6797: observe and protect the modem
+
+Before the modem may start, read whether it is powered and whether the
+bootloader's address remap is the expected, locked one. Add the provider
+that sets the modem's memory protection through the secure monitor. It acts
+only when the start code asks it to.
+
+[gemini-pda-linux: only the Kconfig and Makefile entries whose code is
+here. The bring-up fence is left out, except for its header, which the
+protection code uses.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ drivers/soc/mediatek/Kconfig.cellular         | 113 ++++++
+ drivers/soc/mediatek/Makefile.cellular        |  10 +
+ ...t6797-md1-boot-status-observe-kunit-test.c |  92 +++++
+ .../mediatek/mt6797-md1-boot-status-observe.c | 370 ++++++++++++++++++
+ .../soc/mediatek/mt6797-md1-emi-mpu-core.c    | 225 +++++++++++
+ .../mediatek/mt6797-md1-emi-mpu-kunit-test.c  | 298 ++++++++++++++
+ drivers/soc/mediatek/mt6797-md1-emi-mpu.c     | 220 +++++++++++
+ .../mediatek/mt6797-md1-remap-attest-core.c   |  68 ++++
+ .../mt6797-md1-remap-attest-kunit-test.c      | 127 ++++++
+ .../mediatek/mt6797-md1-remap-observe-core.c  |  47 +++
+ .../mt6797-md1-remap-observe-kunit-test.c     | 173 ++++++++
+ .../soc/mediatek/mt6797-md1-remap-observe.c   | 164 ++++++++
+ .../mediatek/mt6797-md1-boot-status-observe.h |  45 +++
+ .../soc/mediatek/mt6797-md1-bringup-fence.h   | 146 +++++++
+ .../linux/soc/mediatek/mt6797-md1-emi-mpu.h   |  82 ++++
+ .../soc/mediatek/mt6797-md1-remap-attest.h    |  52 +++
+ .../soc/mediatek/mt6797-md1-remap-observe.h   |  49 +++
+ 17 files changed, 2281 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-boot-status-observe-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-emi-mpu-core.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-emi-mpu-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-emi-mpu.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-remap-attest-core.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-remap-attest-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-remap-observe-core.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-remap-observe-kunit-test.c
+ create mode 100644 drivers/soc/mediatek/mt6797-md1-remap-observe.c
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-boot-status-observe.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-bringup-fence.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-emi-mpu.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-remap-attest.h
+ create mode 100644 include/linux/soc/mediatek/mt6797-md1-remap-observe.h
+
+diff --git a/drivers/soc/mediatek/Kconfig.cellular b/drivers/soc/mediatek/Kconfig.cellular
+index 81d523586..6e606dad4 100644
+--- a/drivers/soc/mediatek/Kconfig.cellular
++++ b/drivers/soc/mediatek/Kconfig.cellular
+@@ -1,5 +1,89 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
++config MTK_MT6797_MD1_BOOT_STATUS_OBSERVE
++	tristate "MT6797 MD1 boot-status observer"
++	depends on OF
++	depends on MTK_MT6797_MD1_LK_HANDOFF_PROBE=y
++	help
++	  Build one explicitly gated, read-only observation of the two AP-visible
++	  MD1 boot-status registers and the AP/SPM ownership words used by the active
++	  vendor MD1 power path. The resulting cold-off, powered-domain-reset-held,
++	  powered-domain-reset-deasserted, or inconsistent classification chooses the
++	  next experiment without changing hardware state. It never classifies the
++	  separate MD boot vector or execution state.
++
++	  The driver has no matching Gemini node by default. A separately loaded
++	  overlay must provide exactly the vendor 0x10201300/8 resource and the
++	  mediatek,experimental-md1-boot-status property. Probe also requires
++	  mt6797_md1_boot_status_observe.enable_experimental_boot_status=1.
++	  The one-shot probe performs exactly three reads of each boot-status
++	  register and one fixed SPM/infracfg snapshot. It does not acquire or enable
++	  clocks, power domains, resets, IRQs, DMA, shared memory, firmware, SIM, or
++	  radio functions, and contains no write/poll/retry path. It cannot make a
++	  fabric-wide stalled MMIO read recoverable.
++
++config MTK_MT6797_MD1_BOOT_STATUS_OBSERVE_KUNIT_TEST
++	bool "KUnit tests for MT6797 MD1 power-state observation"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_BOOT_STATUS_OBSERVE=y
++	help
++	  Exercise the read-only MD1 SPM/infracfg snapshot classifier, including
++	  active-path cold consistency, powered domain-reset-held, domain-reset-
++	  deasserted, and inconsistent states. Domain reset state never implies MD1
++	  boot-vector release or execution. The suite has no platform device and
++	  cannot access Gemini hardware.
++
++config MTK_MT6797_MD1_REMAP_ATTEST_CORE
++	bool
++	help
++	  Internal, data-only classifier for an independently acquired MT6797 MD1
++	  bank4/remap-lock snapshot. It has no MMIO, Device Tree, MPU, remap writer,
++	  SMC, clock, power, reset, WDT, firmware, partition, transport, SIM, RF,
++	  or boot-vector path.
++
++config MTK_MT6797_MD1_REMAP_ATTEST_KUNIT_TEST
++	bool "KUnit tests for MT6797 MD1 LK remap preconditions"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	select MTK_MT6797_MD1_REMAP_ATTEST_CORE
++	help
++	  Exercise exact LK-plan bank4 matching for both source-selected address
++	  modes, MD1 lock refusal, mismatch refusal, and output atomicity. It does
++	  not acquire a snapshot itself and cannot access MD1 hardware.
++
++config MTK_MT6797_MD1_REMAP_OBSERVE_CORE
++	bool
++	select MTK_MT6797_MD1_REMAP_ATTEST_CORE
++	help
++	  Internal reader-callback core for the separately gated MT6797 MD1
++	  infracfg remap observer. It has no MMIO mapping, Device Tree, MPU, remap
++	  writer, SMC, WDT, reset, power, clock, CCIF, firmware, partition,
++	  transport, SIM, RF, or boot-vector path.
++
++config MTK_MT6797_MD1_REMAP_OBSERVE
++	tristate "MT6797 MD1 read-only infracfg remap observer"
++	depends on OF && ARM64
++	depends on MTK_MT6797_MD1_LK_HANDOFF_PROBE=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	select MTK_MT6797_MD1_REMAP_OBSERVE_CORE
++	help
++	  Build the default-disabled, one-shot MT6797 MD1 observer. It copies only
++	  a validated LK hand-off plan, then reads exactly bank0, bank4 and the MD1
++	  remap lock from a fixed infracfg-AO resource. It reports the raw values and
++	  their exact public-LK classifier result. A mismatch or absent lock is a
++	  refusal observation, never ownership to rewrite it.
++
++config MTK_MT6797_MD1_REMAP_OBSERVE_KUNIT_TEST
++	bool "KUnit tests for MT6797 MD1 remap observer"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	select MTK_MT6797_MD1_REMAP_OBSERVE_CORE
++	help
++	  Exercise the exact five read offsets, both public-LK bank4 classifications,
++	  rejected lock/mismatch reporting, and plan rejection before a callback is
++	  reached. The suite uses fake reads only and has no platform device or MD1
++	  hardware path.
++
+ config MTK_MT6797_MD1_FIRMWARE_PREFLIGHT
+ 	bool "MT6797 MD1 firmware hand-off preflight"
+ 	help
+@@ -36,6 +120,35 @@ config MTK_MT6797_MD1_MPU_REMAP_PLAN_KUNIT_TEST
+ 	  encodings, empty regions and output atomicity without Device Tree, MMIO,
+ 	  firmware acquisition or Gemini hardware. The suite cannot access MD1.
+ 
++config MTK_MT6797_MD1_EMI_MPU_CORE
++	bool
++
++config MTK_MT6797_MD1_EMI_MPU
++	bool "MT6797 MD1 one-way secure EMI-MPU provider"
++	depends on OF && ARM64
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	depends on MTK_MT6797_MD1_LK_HANDOFF_PROBE=y
++	depends on MTK_MT6797_MD1_REMAP_OBSERVE=y
++	select MTK_MT6797_MD1_EMI_MPU_CORE
++	help
++	  Build the default-disabled MD1 secure-monitor EMI-MPU provider. It uses
++	  vendor SIP SET 0x82000209 for the exact initial and stage-one region
++	  sequence, captures every return status, and has no readback or inverse.
++	  Any attempted error permanently latches a reset/reboot requirement.
++	  Regions the attested LK-locked plan already programs with identical
++	  values are skipped, mirroring the vendor run-env-ready bypass.
++
++config MTK_MT6797_MD1_EMI_MPU_KUNIT_TEST
++	bool "KUnit tests for the MT6797 MD1 secure EMI-MPU provider core"
++	depends on KUNIT=y
++	depends on MTK_MT6797_MD1_MPU_REMAP_PLAN=y
++	select MTK_MT6797_MD1_EMI_MPU_CORE
++	help
++	  Exercise exact vendor region/permission order, captured fake-SMC failure
++	  handling, fatal latching and strict hand-off-plan validation without SMC,
++	  Device Tree, MMIO, firmware acquisition, Gemini hardware or MD1 release.
++	  The suite cannot reach secure firmware or alter modem state.
++
+ config MTK_MT6797_MD1_LK_HANDOFF
+ 	bool "MT6797 MD1 LK CCCI hand-off parser"
+ 	help
+diff --git a/drivers/soc/mediatek/Makefile.cellular b/drivers/soc/mediatek/Makefile.cellular
+index 17597f62b..d2cc355e2 100644
+--- a/drivers/soc/mediatek/Makefile.cellular
++++ b/drivers/soc/mediatek/Makefile.cellular
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_MT6797_MD1_BOOT_STATUS_OBSERVE) += mt6797-md1-boot-status-observe.o
++obj-$(CONFIG_MTK_MT6797_MD1_BOOT_STATUS_OBSERVE_KUNIT_TEST) += mt6797-md1-boot-status-observe-kunit-test.o
+ obj-$(CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT) += mt6797-md1-firmware.o
+ obj-$(CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT_KUNIT_TEST) += mt6797-md1-firmware-kunit-test.o
+ obj-$(CONFIG_MTK_MT6797_MD1_MPU_REMAP_PLAN) += mt6797-md1-mpu-remap-plan.o
+@@ -7,3 +9,11 @@ obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF) += mt6797-md1-lk-handoff.o
+ obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF) += mt6797-md3-lk-handoff.o
+ obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF_KUNIT_TEST) += mt6797-md1-lk-handoff-kunit-test.o
+ obj-$(CONFIG_MTK_MT6797_MD1_LK_HANDOFF_PROBE) += mt6797-md1-lk-handoff-probe.o
++obj-$(CONFIG_MTK_MT6797_MD1_EMI_MPU_CORE) += mt6797-md1-emi-mpu-core.o
++obj-$(CONFIG_MTK_MT6797_MD1_EMI_MPU) += mt6797-md1-emi-mpu.o
++obj-$(CONFIG_MTK_MT6797_MD1_EMI_MPU_KUNIT_TEST) += mt6797-md1-emi-mpu-kunit-test.o
++obj-$(CONFIG_MTK_MT6797_MD1_REMAP_ATTEST_CORE) += mt6797-md1-remap-attest-core.o
++obj-$(CONFIG_MTK_MT6797_MD1_REMAP_ATTEST_KUNIT_TEST) += mt6797-md1-remap-attest-kunit-test.o
++obj-$(CONFIG_MTK_MT6797_MD1_REMAP_OBSERVE_CORE) += mt6797-md1-remap-observe-core.o
++obj-$(CONFIG_MTK_MT6797_MD1_REMAP_OBSERVE) += mt6797-md1-remap-observe.o
++obj-$(CONFIG_MTK_MT6797_MD1_REMAP_OBSERVE_KUNIT_TEST) += mt6797-md1-remap-observe-kunit-test.o
+diff --git a/drivers/soc/mediatek/mt6797-md1-boot-status-observe-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-boot-status-observe-kunit-test.c
+new file mode 100644
+index 000000000..637ca4f51
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-boot-status-observe-kunit-test.c
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <kunit/test.h>
++#include <linux/soc/mediatek/mt6797-md1-boot-status-observe.h>
++
++#define MD1_REQUESTS	(BIT(2) | BIT(3))
++#define MD1_COLD_BITS	(BIT(1) | BIT(4) | BIT(8))
++#define MD1_PROTECT	(BIT(3) | BIT(4) | BIT(5) | BIT(7) | BIT(10) | BIT(16))
++
++static void mt6797_md1_power_cold_consistent_test(struct kunit *test)
++{
++	struct mt6797_md1_power_snapshot snapshot = {
++		.poweron_config = BIT(0),
++		.md1_pwr_con = MD1_COLD_BITS,
++		.md_ext_buck_iso = BIT(0),
++		.infra_protect_en = MD1_PROTECT,
++		.infra_protect_sta = MD1_PROTECT,
++	};
++	bool cold_consistent;
++
++	KUNIT_EXPECT_EQ(test,
++			mt6797_md1_power_state_classify(&snapshot, &cold_consistent),
++			MT6797_MD1_POWER_COLD_OFF);
++	KUNIT_EXPECT_TRUE(test, cold_consistent);
++}
++
++static void mt6797_md1_power_cold_without_pg_signature_test(struct kunit *test)
++{
++	struct mt6797_md1_power_snapshot snapshot = {
++		.poweron_config = BIT(0),
++		.md1_pwr_con = MD1_COLD_BITS,
++		.md_ext_buck_iso = BIT(0),
++	};
++	bool cold_consistent = true;
++
++	KUNIT_EXPECT_EQ(test,
++			mt6797_md1_power_state_classify(&snapshot, &cold_consistent),
++			MT6797_MD1_POWER_COLD_OFF);
++	KUNIT_EXPECT_FALSE(test, cold_consistent);
++}
++
++static void mt6797_md1_power_reset_held_test(struct kunit *test)
++{
++	struct mt6797_md1_power_snapshot snapshot = {
++		.pwr_status = BIT(0),
++		.pwr_status_2nd = BIT(0),
++		.md1_pwr_con = MD1_REQUESTS,
++	};
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_power_state_classify(&snapshot, NULL),
++			MT6797_MD1_POWERED_DOMAIN_RESET_HELD);
++}
++
++static void mt6797_md1_power_domain_reset_deasserted_test(struct kunit *test)
++{
++	struct mt6797_md1_power_snapshot snapshot = {
++		.pwr_status = BIT(0),
++		.pwr_status_2nd = BIT(0),
++		.md1_pwr_con = MD1_REQUESTS | BIT(0),
++	};
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_power_state_classify(&snapshot, NULL),
++			MT6797_MD1_POWERED_DOMAIN_RESET_DEASSERTED);
++}
++
++static void mt6797_md1_power_inconsistent_test(struct kunit *test)
++{
++	struct mt6797_md1_power_snapshot snapshot = {
++		.pwr_status = BIT(0),
++		.md1_pwr_con = MD1_REQUESTS,
++	};
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_power_state_classify(&snapshot, NULL),
++			MT6797_MD1_POWER_INCONSISTENT);
++}
++
++static struct kunit_case mt6797_md1_power_cases[] = {
++	KUNIT_CASE(mt6797_md1_power_cold_consistent_test),
++	KUNIT_CASE(mt6797_md1_power_cold_without_pg_signature_test),
++	KUNIT_CASE(mt6797_md1_power_reset_held_test),
++	KUNIT_CASE(mt6797_md1_power_domain_reset_deasserted_test),
++	KUNIT_CASE(mt6797_md1_power_inconsistent_test),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_power_suite = {
++	.name = "mt6797-md1-power-observe",
++	.test_cases = mt6797_md1_power_cases,
++};
++
++kunit_test_suite(mt6797_md1_power_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+new file mode 100644
+index 000000000..a9248d2bb
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-boot-status-observe.c
+@@ -0,0 +1,370 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * One-shot, explicitly gated MT6797 MD1 boot-status observation.
++ *
++ * The MT6797 vendor CCCI driver reads MD1_CFG_BOOT_STATS0/1 from the AP
++ * infrastructure view when reporting modem boot status.  It maps the two
++ * words at 0x10201300, makes two dummy reads, and reports the third:
++ *
++ * drivers/misc/mediatek/eccci/mt6797/modem_reg_base.h:70-72
++ * drivers/misc/mediatek/eccci/mt6797/cldma_platform.c:360-378
++ *
++ * This is deliberately narrower than a CCCI/CLDMA driver. It reads the fixed
++ * AP/SPM ownership words plus vendor-diagnostic AP/MD CCIF words after status
++ * sampling; it never maps CLDMA, CCIF SRAM, CCCI carve-outs or transport state.
++ * There are no writes, clock/power/reset/IRQ/DMA requests, firmware or
++ * shared-memory I/O.
++ */
++
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/kernel.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mutex.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/soc/mediatek/mt6797-md1-boot-status-observe.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++
++#define MT6797_MD1_BOOT_STATUS_BASE	0x10201300
++#define MT6797_MD1_BOOT_STATUS_SIZE	0x8
++#define MT6797_MD1_BOOT_STATUS0		0x0
++#define MT6797_MD1_BOOT_STATUS1		0x4
++#define MT6797_MD1_BOOT_STATUS_SAMPLES	3
++#define MT6797_MD1_AP_CCIF_BASE		0x10209000
++#define MT6797_MD1_MD_CCIF_BASE		0x1020a000
++#define MT6797_MD1_CCIF_SIZE			0x1000
++#define MT6797_MD1_CCIF_CON			0x0
++#define MT6797_MD1_CCIF_BUSY			0x4
++#define MT6797_MD1_CCIF_START			0x8
++#define MT6797_MD1_CCIF_RCHNUM			0x10
++#define MT6797_MD1_CCIF_ACK			0x14
++
++/* Active vendor CCF path: drivers/clk/mediatek/clk-mt6797-pg.c:131-198. */
++#define MT6797_MD1_SPM_POWERON_CONFIG_EN	0x000
++#define MT6797_MD1_SPM_PWR_STATUS		0x180
++#define MT6797_MD1_SPM_PWR_STATUS_2ND		0x184
++#define MT6797_MD1_SPM_MD1_PWR_CON		0x320
++#define MT6797_MD1_SPM_MD_EXT_BUCK_ISO		0x390
++#define MT6797_MD1_INFRA_PROTECT_EN		0x220
++#define MT6797_MD1_INFRA_PROTECT_STA1		0x228
++#define MT6797_MD1_INFRA_SRC_CLKENA		0xf0c
++#define MT6797_MD1_PWR_STATUS_BIT		BIT(0)
++#define MT6797_MD1_PWR_RST_B			BIT(0)
++#define MT6797_MD1_PWR_ISO			BIT(1)
++#define MT6797_MD1_PWR_ON			BIT(2)
++#define MT6797_MD1_PWR_ON_2ND			BIT(3)
++#define MT6797_MD1_PWR_CLK_DIS			BIT(4)
++#define MT6797_MD1_SRAM_PDN			BIT(8)
++#define MT6797_MD1_EXT_BUCK_ISO			BIT(0)
++#define MT6797_MD1_PROTECT_MASK			(BIT(3) | BIT(4) | BIT(5) | \
++						 BIT(7) | BIT(10) | BIT(16))
++
++
++static DEFINE_MUTEX(mt6797_md1_boot_status_evidence_lock);
++static struct mt6797_md1_boot_status_evidence mt6797_md1_boot_status_evidence;
++
++int mt6797_md1_boot_status_evidence_get(
++	struct mt6797_md1_boot_status_evidence *evidence)
++{
++	if (!evidence)
++		return -EINVAL;
++
++	mutex_lock(&mt6797_md1_boot_status_evidence_lock);
++	*evidence = mt6797_md1_boot_status_evidence;
++	mutex_unlock(&mt6797_md1_boot_status_evidence_lock);
++	return evidence->observed ? 0 : -ENODATA;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_boot_status_evidence_get);
++
++enum mt6797_md1_power_state
++mt6797_md1_power_state_classify(const struct mt6797_md1_power_snapshot *snapshot,
++				bool *cold_consistent)
++{
++	const u32 requests = MT6797_MD1_PWR_ON | MT6797_MD1_PWR_ON_2ND;
++	const u32 cold_bits = MT6797_MD1_PWR_ISO | MT6797_MD1_PWR_CLK_DIS |
++		MT6797_MD1_SRAM_PDN;
++	bool status, status_2nd;
++	enum mt6797_md1_power_state state = MT6797_MD1_POWER_INCONSISTENT;
++
++	if (cold_consistent)
++		*cold_consistent = false;
++	if (!snapshot)
++		return state;
++
++	status = snapshot->pwr_status & MT6797_MD1_PWR_STATUS_BIT;
++	status_2nd = snapshot->pwr_status_2nd & MT6797_MD1_PWR_STATUS_BIT;
++	if (status != status_2nd)
++		return state;
++
++	if (!status && !(snapshot->md1_pwr_con & requests) &&
++	    !(snapshot->md1_pwr_con & MT6797_MD1_PWR_RST_B))
++		state = MT6797_MD1_POWER_COLD_OFF;
++	else if (status &&
++		 (snapshot->md1_pwr_con & requests) == requests)
++		state = snapshot->md1_pwr_con & MT6797_MD1_PWR_RST_B ?
++			MT6797_MD1_POWERED_DOMAIN_RESET_DEASSERTED :
++			MT6797_MD1_POWERED_DOMAIN_RESET_HELD;
++
++	if (cold_consistent && state == MT6797_MD1_POWER_COLD_OFF)
++		*cold_consistent = snapshot->poweron_config & BIT(0) &&
++			(snapshot->md1_pwr_con & cold_bits) == cold_bits &&
++			snapshot->md_ext_buck_iso & MT6797_MD1_EXT_BUCK_ISO &&
++			(snapshot->infra_protect_en & MT6797_MD1_PROTECT_MASK) ==
++				MT6797_MD1_PROTECT_MASK &&
++			(snapshot->infra_protect_sta & MT6797_MD1_PROTECT_MASK) ==
++				MT6797_MD1_PROTECT_MASK;
++	return state;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_power_state_classify);
++
++static const char *mt6797_md1_power_state_name(enum mt6797_md1_power_state state)
++{
++	switch (state) {
++	case MT6797_MD1_POWER_COLD_OFF:
++		return "cold-off";
++	case MT6797_MD1_POWERED_DOMAIN_RESET_HELD:
++		return "powered-domain-reset-held";
++	case MT6797_MD1_POWERED_DOMAIN_RESET_DEASSERTED:
++		return "powered-domain-reset-deasserted-boot-vector-unknown";
++	default:
++		return "inconsistent";
++	}
++}
++
++static int mt6797_md1_snapshot_word_read(struct device *dev,
++					 struct regmap *regmap, unsigned int reg,
++					 u32 *value, const char *name)
++{
++	int ret;
++
++	ret = regmap_read(regmap, reg, value);
++	return ret ? dev_err_probe(dev, ret, "read %s failed\n", name) : 0;
++}
++
++static int mt6797_md1_power_snapshot_read(struct device *dev,
++					  struct mt6797_md1_power_snapshot *snapshot)
++{
++	struct regmap *infra, *spm;
++	int ret;
++
++	spm = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,spm");
++	if (IS_ERR(spm))
++		return dev_err_probe(dev, PTR_ERR(spm), "SPM syscon unavailable\n");
++	infra = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,infracfg");
++	if (IS_ERR(infra))
++		return dev_err_probe(dev, PTR_ERR(infra),
++				     "infracfg syscon unavailable\n");
++
++	ret = mt6797_md1_snapshot_word_read(dev, spm,
++					    MT6797_MD1_SPM_POWERON_CONFIG_EN,
++					    &snapshot->poweron_config,
++					    "poweron_config");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, spm,
++					    MT6797_MD1_SPM_PWR_STATUS,
++					    &snapshot->pwr_status, "pwr_status");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, spm,
++					    MT6797_MD1_SPM_PWR_STATUS_2ND,
++					    &snapshot->pwr_status_2nd,
++					    "pwr_status_2nd");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, spm,
++					    MT6797_MD1_SPM_MD1_PWR_CON,
++					    &snapshot->md1_pwr_con, "md1_pwr_con");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, spm,
++					    MT6797_MD1_SPM_MD_EXT_BUCK_ISO,
++					    &snapshot->md_ext_buck_iso,
++					    "md_ext_buck_iso");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, infra,
++					    MT6797_MD1_INFRA_PROTECT_EN,
++					    &snapshot->infra_protect_en,
++					    "infra_protect_en");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, infra,
++					    MT6797_MD1_INFRA_PROTECT_STA1,
++					    &snapshot->infra_protect_sta,
++					    "infra_protect_sta");
++	if (ret)
++		return ret;
++	ret = mt6797_md1_snapshot_word_read(dev, infra,
++					    MT6797_MD1_INFRA_SRC_CLKENA,
++					    &snapshot->infra_srcclkena,
++					    "infra_srcclkena");
++	if (ret)
++		return ret;
++	return 0;
++}
++
++static int mt6797_md1_boot_status_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	const struct resource *res;
++	const struct resource *ap_ccif_res, *md_ccif_res;
++	void __iomem *base, *ap_ccif, *md_ccif;
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_power_snapshot power;
++	enum mt6797_md1_power_state power_state;
++	bool cold_consistent;
++	u32 stats0[MT6797_MD1_BOOT_STATUS_SAMPLES];
++	u32 stats1[MT6797_MD1_BOOT_STATUS_SAMPLES];
++	u32 ap_con, ap_busy, ap_start, ap_rchnum, ap_ack, md_busy, md_ack;
++	unsigned int i;
++	int ret;
++
++	if (!device_property_read_bool(dev,
++				       "mediatek,experimental-md1-boot-status"))
++		return dev_err_probe(dev, -EPERM,
++			"refusing MD1 boot-status observation without DT configuration\n");
++	/*
++	 * This observer is meaningful only after the LK hand-off probe has verified
++	 * the native v2 table, image/load evidence and live CCCI mblock contract.
++	 * The plan getter is an attestation boundary, not permission for control.
++	 */
++	ret = mt6797_md1_lk_handoff_plan_get(&plan);
++	if (ret == -ENODATA)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++			"waiting for read-only LK hand-off preflight publication\n");
++	if (ret)
++		return dev_err_probe(dev, ret,
++			"MD1 boot-status rejected by LK hand-off preflight\n");
++	if (!mt6797_md1_lk_handoff_image_loaded())
++		return dev_err_probe(dev, -ENODATA,
++			"MD1 boot-status requires completed read-only LK hand-off preflight\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
++					   "md1-boot-status");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL,
++			"missing md1-boot-status resource\n");
++
++	if (res->start != MT6797_MD1_BOOT_STATUS_BASE ||
++	    resource_size(res) != MT6797_MD1_BOOT_STATUS_SIZE)
++		return dev_err_probe(dev, -EINVAL,
++			"md1-boot-status must be %08x/%#x\n",
++			MT6797_MD1_BOOT_STATUS_BASE, MT6797_MD1_BOOT_STATUS_SIZE);
++
++	base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!base)
++		return -ENOMEM;
++
++	/*
++	 * This fixed sequence matches the vendor's two dummy reads and one report
++	 * read per word.  It has no delay, poll, retry, or write path.  A printk
++	 * immediately before every read leaves a serial/log boundary if a read
++	 * itself wedges the fabric; software cannot recover from such a wedge.
++	 */
++	for (i = 0; i < MT6797_MD1_BOOT_STATUS_SAMPLES; i++) {
++		dev_info(dev, "before MD1_BOOT_STATS0 sample %u/%u\n", i + 1,
++			 MT6797_MD1_BOOT_STATUS_SAMPLES);
++		stats0[i] = readl(base + MT6797_MD1_BOOT_STATUS0);
++		dev_info(dev, "after MD1_BOOT_STATS0 sample %u/%u = %#08x\n", i + 1,
++			 MT6797_MD1_BOOT_STATUS_SAMPLES, stats0[i]);
++	}
++
++	for (i = 0; i < MT6797_MD1_BOOT_STATUS_SAMPLES; i++) {
++		dev_info(dev, "before MD1_BOOT_STATS1 sample %u/%u\n", i + 1,
++			 MT6797_MD1_BOOT_STATUS_SAMPLES);
++		stats1[i] = readl(base + MT6797_MD1_BOOT_STATUS1);
++		dev_info(dev, "after MD1_BOOT_STATS1 sample %u/%u = %#08x\n", i + 1,
++			 MT6797_MD1_BOOT_STATUS_SAMPLES, stats1[i]);
++	}
++
++	dev_info(dev,
++		 "MD1 boot-status complete: stats0=%#08x/%#08x/%#08x stats1=%#08x/%#08x/%#08x; no writes\n",
++		 stats0[0], stats0[1], stats0[2], stats1[0], stats1[1], stats1[2]);
++	ret = mt6797_md1_power_snapshot_read(dev, &power);
++	if (ret)
++		return ret;
++	power_state = mt6797_md1_power_state_classify(&power, &cold_consistent);
++	dev_info(dev,
++		 "read-only MD1 ownership snapshot: poweron=%#08x status=%#08x/%#08x pwr_con=%#08x ext_buck_iso=%#08x protect=%#08x/%#08x srcclkena=%#08x state=%s active-pg-cold-consistent=%u boot-vector=unknown execution=unknown; writes=none\n",
++		 power.poweron_config, power.pwr_status, power.pwr_status_2nd,
++		 power.md1_pwr_con, power.md_ext_buck_iso,
++		 power.infra_protect_en, power.infra_protect_sta,
++		 power.infra_srcclkena, mt6797_md1_power_state_name(power_state),
++		 cold_consistent);
++	/* Publish only after every one of the fixed read-only samples completed. */
++	mutex_lock(&mt6797_md1_boot_status_evidence_lock);
++	mt6797_md1_boot_status_evidence = (struct mt6797_md1_boot_status_evidence) {
++		.stats0_samples = MT6797_MD1_BOOT_STATUS_SAMPLES,
++		.stats1_samples = MT6797_MD1_BOOT_STATUS_SAMPLES,
++		.stats0_final = stats0[MT6797_MD1_BOOT_STATUS_SAMPLES - 1],
++		.stats1_final = stats1[MT6797_MD1_BOOT_STATUS_SAMPLES - 1],
++		.power = power,
++		.power_state = power_state,
++		.active_pg_cold_consistent = cold_consistent,
++		.observed = true,
++	};
++	mutex_unlock(&mt6797_md1_boot_status_evidence_lock);
++
++	/*
++	 * Vendor CCCI's diagnostic dump reads AP_CON, AP_BUSY, then AP_START before
++	 * the other AP/MD CCIF registers (modem_cldma.c:3158-3186). Its initialization
++	 * writes AP_CON for arbitration (modem_cldma.c:3750-3755), but this observer
++	 * keeps every value raw. The MD1 CLDMA send path writes BUSY and TCHNUM, not
++	 * START (modem_cldma.c:1812-1822), so no START meaning is inferred here. Its
++	 * interrupt path treats AP_RCHNUM as the received channel bitmap before ACKing
++	 * it (modem_cldma.c:1940-1948); this observer never ACKs, requests the IRQ,
++	 * decodes a channel, or accesses CHDATA/CLDMA state.
++	 */
++	ap_ccif_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ap-ccif");
++	md_ccif_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "md-ccif");
++	if (!ap_ccif_res || !md_ccif_res ||
++	    ap_ccif_res->start != MT6797_MD1_AP_CCIF_BASE ||
++	    md_ccif_res->start != MT6797_MD1_MD_CCIF_BASE ||
++	    resource_size(ap_ccif_res) != MT6797_MD1_CCIF_SIZE ||
++	    resource_size(md_ccif_res) != MT6797_MD1_CCIF_SIZE)
++		return dev_err_probe(dev, -EINVAL, "invalid read-only CCIF resources\n");
++	ap_ccif = devm_ioremap(dev, ap_ccif_res->start,
++			       resource_size(ap_ccif_res));
++	md_ccif = devm_ioremap(dev, md_ccif_res->start,
++			       resource_size(md_ccif_res));
++	if (!ap_ccif || !md_ccif)
++		return -ENOMEM;
++	dev_info(dev, "before passive MD1 CCIF snapshot\n");
++	ap_con = readl(ap_ccif + MT6797_MD1_CCIF_CON);
++	ap_busy = readl(ap_ccif + MT6797_MD1_CCIF_BUSY);
++	ap_start = readl(ap_ccif + MT6797_MD1_CCIF_START);
++	ap_rchnum = readl(ap_ccif + MT6797_MD1_CCIF_RCHNUM);
++	ap_ack = readl(ap_ccif + MT6797_MD1_CCIF_ACK);
++	md_busy = readl(md_ccif + MT6797_MD1_CCIF_BUSY);
++	md_ack = readl(md_ccif + MT6797_MD1_CCIF_ACK);
++	dev_info(dev,
++		 "passive MD1 CCIF snapshot: ap_con=%#08x ap_busy=%#08x ap_start=%#08x ap_rchnum=%#08x ap_ack=%#08x md_busy=%#08x md_ack=%#08x; interpretation=raw-only writes=none\n",
++		 ap_con, ap_busy, ap_start, ap_rchnum, ap_ack, md_busy, md_ack);
++	return 0;
++}
++
++static const struct of_device_id mt6797_md1_boot_status_of_match[] = {
++	{ .compatible = "mediatek,mt6797-md1-boot-status-observe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6797_md1_boot_status_of_match);
++
++static struct platform_driver mt6797_md1_boot_status_driver = {
++	.probe = mt6797_md1_boot_status_probe,
++	.driver = {
++		.name = "mt6797-md1-boot-status-observe",
++		.of_match_table = mt6797_md1_boot_status_of_match,
++	},
++};
++module_platform_driver(mt6797_md1_boot_status_driver);
++
++MODULE_DESCRIPTION("Explicitly gated MT6797 MD1 boot-status observer");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-emi-mpu-core.c b/drivers/soc/mediatek/mt6797-md1-emi-mpu-core.c
+new file mode 100644
+index 000000000..3da0e5aa0
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-emi-mpu-core.c
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware-free MT6797 MD1 secure EMI-MPU transaction core.
++ *
++ * Exact vendor order: initial header region 0 / EMI 11, shared EMI 7, then
++ * after reset-held power header regions 1..4 / EMI 12,13,10,14.  Region 13
++ * uses the vendor temporary 0x0016db44 permission in the latter phase.  HS1
++ * then replaces only region 13 with the final CHECK_HEADER permission.
++ *
++ * There is deliberately no GET/readback or inverse callback.  The vendor
++ * secure call can have changed a region before reporting failure, so every
++ * nonzero SET result makes this object permanently fatal.
++ */
++
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/sizes.h>
++#include <linux/soc/mediatek/mt6797-md1-bringup-fence.h>
++#include <linux/soc/mediatek/mt6797-md1-emi-mpu.h>
++#include <linux/string.h>
++
++static const u8 mt6797_md1_emi_mpu_regions[] = { 11, 12, 13, 10, 14, 7 };
++
++static bool mt6797_md1_emi_mpu_plan_valid(
++	const struct mt6797_md1_mpu_remap_plan *plan)
++{
++	unsigned int i;
++
++	if (!plan || !plan->lk_reported_load_complete ||
++	    plan->firmware.header_version < 4 ||
++	    plan->firmware.header_version > 6 ||
++	    plan->firmware.bind_sys_id != 1 ||
++	    plan->firmware.region_count < MT6797_MD1_MPU_PLAN_HEADER_ENTRIES ||
++	    plan->firmware.region_count > MT6797_MD1_CHECK_HEADER_REGION_MAX ||
++	    !plan->firmware.raw_image_size || !plan->firmware.md_memory_size ||
++	    plan->firmware.raw_image_size > plan->firmware.md_memory_size)
++		return false;
++
++	for (i = 0; i < MT6797_MD1_MPU_PLAN_ENTRIES; i++) {
++		const struct mt6797_md1_mpu_plan_entry *entry = &plan->mpu[i];
++		u8 header_region = i == MT6797_MD1_MPU_SHARED_ENTRY ? U8_MAX : i;
++
++		if (entry->emi_mpu_region != mt6797_md1_emi_mpu_regions[i] ||
++		    entry->check_header_region != header_region ||
++		    !entry->start || entry->start > entry->end ||
++		    (entry->start & (SZ_64K - 1)) ||
++		    (entry->end & (SZ_64K - 1)) != SZ_64K - 1 ||
++		    entry->access_permission & ~MT6797_MD1_EMI_MPU_PERMISSION_MASK)
++			return false;
++	}
++	if (plan->md1_md3_smem.start) {
++		const struct mt6797_md1_mpu_plan_entry *entry = &plan->md1_md3_smem;
++
++		if (entry->emi_mpu_region != 9 || entry->check_header_region != U8_MAX ||
++		    entry->start != plan->mpu[MT6797_MD1_MPU_SHARED_ENTRY].end + 1 ||
++		    entry->start > entry->end || (entry->start & (SZ_64K - 1)) ||
++		    (entry->end & (SZ_64K - 1)) != SZ_64K - 1 ||
++		    entry->access_permission != 0x00b45b40)
++			return false;
++	} else if (plan->md1_md3_smem.end || plan->md1_md3_smem.access_permission ||
++		   plan->md1_md3_smem.emi_mpu_region ||
++		   plan->md1_md3_smem.check_header_region) {
++		return false;
++	}
++	return true;
++}
++
++static bool mt6797_md1_emi_mpu_entries_valid(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count)
++{
++	const struct mt6797_md1_mpu_plan_entry *expected;
++	unsigned int i;
++
++	if (!mt6797_md1_emi_mpu_plan_valid(plan) || !entries)
++		return false;
++	if (phase == MT6797_MD1_EMI_MPU_INITIAL) {
++		if (count != MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES +
++		    !!plan->md1_md3_smem.start)
++			return false;
++		for (i = 0; i < count; i++) {
++			expected = i == 2 ? &plan->md1_md3_smem :
++				i ? &plan->mpu[MT6797_MD1_MPU_SHARED_ENTRY] : &plan->mpu[0];
++			if (memcmp(&entries[i], expected, sizeof(*entries)))
++				return false;
++		}
++		return true;
++	}
++	if (phase == MT6797_MD1_EMI_MPU_STAGE2)
++		return count == 1 &&
++		       !memcmp(entries, &plan->mpu[2], sizeof(*entries));
++	if (phase != MT6797_MD1_EMI_MPU_STAGE1 ||
++	    count != MT6797_MD1_BRINGUP_STAGE1_MPU_ENTRIES)
++		return false;
++	for (i = 0; i < count; i++) {
++		struct mt6797_md1_mpu_plan_entry temporary = plan->mpu[i + 1];
++
++		if (i == 1)
++			temporary.access_permission =
++				MT6797_MD1_BRINGUP_STAGE1_REGION2_PERMISSION;
++		if (memcmp(&entries[i], &temporary, sizeof(temporary)))
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Value-only plan match for one secure-SET tuple.  This is not skip
++ * authority: the platform provider separately requires the attested
++ * LK-locked observation before it may bypass the secure call.
++ */
++bool mt6797_md1_emi_mpu_plan_entry_matches(
++	const struct mt6797_md1_mpu_remap_plan *plan, u64 start, u64 end,
++	u32 region_permission)
++{
++	u32 region = region_permission >> MT6797_MD1_EMI_MPU_REGION_SHIFT;
++	u32 permission = region_permission & MT6797_MD1_EMI_MPU_PERMISSION_MASK;
++	unsigned int i;
++
++	if (!plan)
++		return false;
++	for (i = 0; i < MT6797_MD1_MPU_PLAN_ENTRIES; i++) {
++		const struct mt6797_md1_mpu_plan_entry *entry = &plan->mpu[i];
++
++		if (entry->emi_mpu_region != region)
++			continue;
++		return entry->start == start && entry->end == end &&
++		       entry->access_permission == permission;
++	}
++	return false;
++}
++
++void mt6797_md1_emi_mpu_core_init(struct mt6797_md1_emi_mpu_core *core)
++{
++	if (!core)
++		return;
++	mutex_init(&core->lock);
++	core->state = MT6797_MD1_EMI_MPU_IDLE;
++}
++
++int mt6797_md1_emi_mpu_core_apply(struct mt6797_md1_emi_mpu_core *core,
++	mt6797_md1_emi_mpu_begin_fn begin, mt6797_md1_emi_mpu_set_fn set,
++	void *context, const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count)
++{
++	unsigned int i;
++	int ret;
++
++	if (!core || !set)
++		return -EINVAL;
++	mutex_lock(&core->lock);
++	if (core->state == MT6797_MD1_EMI_MPU_FATAL ||
++	    core->state == MT6797_MD1_EMI_MPU_STAGE2_COMMITTED) {
++		ret = -EIO;
++		goto unlock;
++	}
++	if ((phase == MT6797_MD1_EMI_MPU_INITIAL &&
++	     core->state != MT6797_MD1_EMI_MPU_IDLE) ||
++	    (phase == MT6797_MD1_EMI_MPU_STAGE1 &&
++	     core->state != MT6797_MD1_EMI_MPU_INITIAL_COMMITTED) ||
++	    (phase == MT6797_MD1_EMI_MPU_STAGE2 &&
++	     core->state != MT6797_MD1_EMI_MPU_STAGE1_COMMITTED)) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	if (!mt6797_md1_emi_mpu_entries_valid(plan, phase, entries, count)) {
++		/* Initial MPU is irreversible too; a bad continuation needs reset. */
++		if (core->state != MT6797_MD1_EMI_MPU_IDLE)
++			core->state = MT6797_MD1_EMI_MPU_FATAL;
++		ret = -EINVAL;
++		goto unlock;
++	}
++	if (core->state == MT6797_MD1_EMI_MPU_IDLE && begin) {
++		ret = begin(context);
++		if (ret)
++			goto unlock;
++	}
++	for (i = 0; i < count; i++) {
++		u32 region_permission = entries[i].access_permission |
++			((u32)entries[i].emi_mpu_region <<
++			 MT6797_MD1_EMI_MPU_REGION_SHIFT);
++
++		ret = set(context, entries[i].start, entries[i].end,
++			  region_permission);
++		if (ret) {
++			core->state = MT6797_MD1_EMI_MPU_FATAL;
++			goto unlock;
++		}
++	}
++	if (phase == MT6797_MD1_EMI_MPU_INITIAL)
++		core->state = MT6797_MD1_EMI_MPU_INITIAL_COMMITTED;
++	else if (phase == MT6797_MD1_EMI_MPU_STAGE1)
++		core->state = MT6797_MD1_EMI_MPU_STAGE1_COMMITTED;
++	else
++		core->state = MT6797_MD1_EMI_MPU_STAGE2_COMMITTED;
++	ret = 0;
++unlock:
++	mutex_unlock(&core->lock);
++	return ret;
++}
++
++void mt6797_md1_emi_mpu_core_latch_fatal(struct mt6797_md1_emi_mpu_core *core)
++{
++	if (!core)
++		return;
++	mutex_lock(&core->lock);
++	if (core->state != MT6797_MD1_EMI_MPU_IDLE)
++		core->state = MT6797_MD1_EMI_MPU_FATAL;
++	mutex_unlock(&core->lock);
++}
++
++enum mt6797_md1_emi_mpu_state
++mt6797_md1_emi_mpu_core_state(struct mt6797_md1_emi_mpu_core *core)
++{
++	enum mt6797_md1_emi_mpu_state state;
++
++	if (!core)
++		return MT6797_MD1_EMI_MPU_FATAL;
++	mutex_lock(&core->lock);
++	state = core->state;
++	mutex_unlock(&core->lock);
++	return state;
++}
+diff --git a/drivers/soc/mediatek/mt6797-md1-emi-mpu-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-emi-mpu-kunit-test.c
+new file mode 100644
+index 000000000..89d09b808
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-emi-mpu-kunit-test.c
+@@ -0,0 +1,298 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hardware-free tests for the MT6797 MD1 one-way secure EMI-MPU core. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/module.h>
++#include <linux/sizes.h>
++#include <linux/soc/mediatek/mt6797-md1-bringup-fence.h>
++#include <linux/soc/mediatek/mt6797-md1-emi-mpu.h>
++
++struct mt6797_md1_emi_mpu_test_smc {
++	u64 starts[MT6797_MD1_MPU_PLAN_ENTRIES + 1];
++	u64 ends[MT6797_MD1_MPU_PLAN_ENTRIES + 1];
++	u32 region_permissions[MT6797_MD1_MPU_PLAN_ENTRIES + 1];
++	unsigned int calls;
++	int fail_at;
++	unsigned int begin_calls;
++};
++
++static int mt6797_md1_emi_mpu_test_begin(void *context)
++{
++	struct mt6797_md1_emi_mpu_test_smc *smc = context;
++
++	smc->begin_calls++;
++	return 0;
++}
++
++static int mt6797_md1_emi_mpu_test_set(void *context, u64 start, u64 end,
++					u32 region_permission)
++{
++	struct mt6797_md1_emi_mpu_test_smc *smc = context;
++	unsigned int call = smc->calls++;
++
++	smc->starts[call] = start;
++	smc->ends[call] = end;
++	smc->region_permissions[call] = region_permission;
++	return call == smc->fail_at ? -EIO : 0;
++}
++
++static struct mt6797_md1_mpu_remap_plan mt6797_md1_emi_mpu_test_plan(void)
++{
++	static const u8 regions[] = { 11, 12, 13, 10, 14, 7 };
++	struct mt6797_md1_mpu_remap_plan plan = { };
++	unsigned int i;
++
++	plan.lk_reported_load_complete = true;
++	plan.firmware.header_version = 6;
++	plan.firmware.bind_sys_id = 1;
++	plan.firmware.region_count = MT6797_MD1_MPU_PLAN_HEADER_ENTRIES;
++	plan.firmware.raw_image_size = 0x100000;
++	plan.firmware.md_memory_size = 0x200000;
++	for (i = 0; i < MT6797_MD1_MPU_PLAN_ENTRIES; i++) {
++		plan.mpu[i].start = 0x80000000ULL + i * SZ_64K;
++		plan.mpu[i].end = plan.mpu[i].start + SZ_64K - 1;
++		plan.mpu[i].access_permission = 0x00010000 + i;
++		plan.mpu[i].emi_mpu_region = regions[i];
++		plan.mpu[i].check_header_region =
++			i == MT6797_MD1_MPU_SHARED_ENTRY ? U8_MAX : i;
++	}
++	return plan;
++}
++
++static void mt6797_md1_emi_mpu_test_entries(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	struct mt6797_md1_mpu_plan_entry initial[],
++	struct mt6797_md1_mpu_plan_entry stage1[])
++{
++	unsigned int i;
++
++	initial[0] = plan->mpu[0];
++	initial[1] = plan->mpu[MT6797_MD1_MPU_SHARED_ENTRY];
++	for (i = 0; i < MT6797_MD1_BRINGUP_STAGE1_MPU_ENTRIES; i++)
++		stage1[i] = plan->mpu[i + 1];
++	stage1[1].access_permission = MT6797_MD1_BRINGUP_STAGE1_REGION2_PERMISSION;
++}
++
++static void mt6797_md1_emi_mpu_exact_order_and_permission(struct kunit *test)
++{
++	struct mt6797_md1_emi_mpu_core core;
++	struct mt6797_md1_emi_mpu_test_smc smc = { .fail_at = -1 };
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++	struct mt6797_md1_mpu_plan_entry initial[2], stage1[4], stage2;
++	static const u8 order[] = { 11, 7, 12, 13, 10, 14, 13 };
++	unsigned int i;
++
++	mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++	mt6797_md1_emi_mpu_core_init(&core);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_INITIAL, initial, ARRAY_SIZE(initial)), 0);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE1, stage1, ARRAY_SIZE(stage1)), 0);
++	stage2 = plan.mpu[2];
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE2, &stage2, 1), 0);
++	KUNIT_EXPECT_EQ(test, smc.begin_calls, 1U);
++	KUNIT_ASSERT_EQ(test, smc.calls, ARRAY_SIZE(order));
++	for (i = 0; i < ARRAY_SIZE(order); i++)
++		KUNIT_EXPECT_EQ(test,
++			smc.region_permissions[i] >> MT6797_MD1_EMI_MPU_REGION_SHIFT,
++			(u32)order[i]);
++	KUNIT_EXPECT_EQ(test, smc.region_permissions[0],
++		plan.mpu[0].access_permission | (11U << MT6797_MD1_EMI_MPU_REGION_SHIFT));
++	KUNIT_EXPECT_EQ(test, smc.region_permissions[1],
++		plan.mpu[5].access_permission | (7U << MT6797_MD1_EMI_MPU_REGION_SHIFT));
++	KUNIT_EXPECT_EQ(test, smc.region_permissions[3],
++		MT6797_MD1_BRINGUP_STAGE1_REGION2_PERMISSION |
++		(13U << MT6797_MD1_EMI_MPU_REGION_SHIFT));
++	KUNIT_EXPECT_EQ(test, smc.region_permissions[6],
++		plan.mpu[2].access_permission |
++		(13U << MT6797_MD1_EMI_MPU_REGION_SHIFT));
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++		MT6797_MD1_EMI_MPU_STAGE2_COMMITTED);
++}
++
++static void mt6797_md1_emi_mpu_initial_partial_failure_is_fatal(struct kunit *test)
++{
++	int fail_at;
++
++	for (fail_at = 0; fail_at < MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES;
++	     fail_at++) {
++		struct mt6797_md1_emi_mpu_core core;
++		struct mt6797_md1_emi_mpu_test_smc smc = { .fail_at = fail_at };
++		struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++		struct mt6797_md1_mpu_plan_entry initial[2], stage1[4];
++
++		mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++		mt6797_md1_emi_mpu_core_init(&core);
++		KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++			mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++			&plan, MT6797_MD1_EMI_MPU_INITIAL, initial,
++			ARRAY_SIZE(initial)), -EIO);
++		KUNIT_EXPECT_EQ(test, smc.calls, (unsigned int)fail_at + 1);
++		KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++			MT6797_MD1_EMI_MPU_FATAL);
++		KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++			mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++			&plan, MT6797_MD1_EMI_MPU_STAGE1, stage1,
++			ARRAY_SIZE(stage1)), -EIO);
++		KUNIT_EXPECT_EQ(test, smc.calls, (unsigned int)fail_at + 1);
++	}
++}
++
++static void mt6797_md1_emi_mpu_stage1_partial_failure_is_fatal(struct kunit *test)
++{
++	int fail_at;
++
++	for (fail_at = 0; fail_at < MT6797_MD1_BRINGUP_STAGE1_MPU_ENTRIES;
++	     fail_at++) {
++		struct mt6797_md1_emi_mpu_core core;
++		struct mt6797_md1_emi_mpu_test_smc smc = {
++			.fail_at = MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES + fail_at,
++		};
++		struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++		struct mt6797_md1_mpu_plan_entry initial[2], stage1[4];
++
++		mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++		mt6797_md1_emi_mpu_core_init(&core);
++		KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++			mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++			&plan, MT6797_MD1_EMI_MPU_INITIAL, initial,
++			ARRAY_SIZE(initial)), 0);
++		KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++			mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++			&plan, MT6797_MD1_EMI_MPU_STAGE1, stage1,
++			ARRAY_SIZE(stage1)), -EIO);
++		KUNIT_EXPECT_EQ(test, smc.calls,
++			MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES + (unsigned int)fail_at + 1);
++		KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++			MT6797_MD1_EMI_MPU_FATAL);
++	}
++}
++
++static void mt6797_md1_emi_mpu_stage2_failure_is_fatal(struct kunit *test)
++{
++	struct mt6797_md1_emi_mpu_core core;
++	struct mt6797_md1_emi_mpu_test_smc smc = {
++		.fail_at = MT6797_MD1_MPU_PLAN_ENTRIES,
++	};
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++	struct mt6797_md1_mpu_plan_entry initial[2], stage1[4], stage2;
++
++	mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++	mt6797_md1_emi_mpu_core_init(&core);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_INITIAL, initial, ARRAY_SIZE(initial)), 0);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE1, stage1, ARRAY_SIZE(stage1)), 0);
++	stage2 = plan.mpu[2];
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE2, &stage2, 1), -EIO);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++		MT6797_MD1_EMI_MPU_FATAL);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE2, &stage2, 1), -EIO);
++	KUNIT_EXPECT_EQ(test, smc.calls,
++		(unsigned int)MT6797_MD1_MPU_PLAN_ENTRIES + 1);
++}
++
++static void mt6797_md1_emi_mpu_rejects_unpinned_handoff_before_smc(struct kunit *test)
++{
++	struct mt6797_md1_emi_mpu_core core;
++	struct mt6797_md1_emi_mpu_test_smc smc = { .fail_at = -1 };
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++	struct mt6797_md1_mpu_plan_entry initial[2], stage1[4];
++
++	mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++	plan.firmware.raw_image_size = 0;
++	mt6797_md1_emi_mpu_core_init(&core);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_INITIAL, initial, ARRAY_SIZE(initial)), -EINVAL);
++	KUNIT_EXPECT_EQ(test, smc.calls, 0U);
++	KUNIT_EXPECT_EQ(test, smc.begin_calls, 0U);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++		MT6797_MD1_EMI_MPU_IDLE);
++}
++
++static void mt6797_md1_emi_mpu_invalid_continuation_latches_fatal(struct kunit *test)
++{
++	struct mt6797_md1_emi_mpu_core core;
++	struct mt6797_md1_emi_mpu_test_smc smc = { .fail_at = -1 };
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++	struct mt6797_md1_mpu_plan_entry initial[2], stage1[4];
++
++	mt6797_md1_emi_mpu_test_entries(&plan, initial, stage1);
++	mt6797_md1_emi_mpu_core_init(&core);
++	KUNIT_ASSERT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_INITIAL, initial, ARRAY_SIZE(initial)), 0);
++	stage1[1].access_permission = plan.mpu[2].access_permission;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_apply(&core,
++		mt6797_md1_emi_mpu_test_begin, mt6797_md1_emi_mpu_test_set, &smc,
++		&plan, MT6797_MD1_EMI_MPU_STAGE1, stage1, ARRAY_SIZE(stage1)), -EINVAL);
++	KUNIT_EXPECT_EQ(test, smc.calls, 2U);
++	KUNIT_EXPECT_EQ(test, mt6797_md1_emi_mpu_core_state(&core),
++		MT6797_MD1_EMI_MPU_FATAL);
++}
++
++static void mt6797_md1_emi_mpu_plan_match_exact_lk_values(struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_emi_mpu_test_plan();
++	u32 region_permission = plan.mpu[0].access_permission |
++		((u32)plan.mpu[0].emi_mpu_region << MT6797_MD1_EMI_MPU_REGION_SHIFT);
++
++	KUNIT_EXPECT_TRUE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[0].start, plan.mpu[0].end, region_permission));
++	KUNIT_EXPECT_TRUE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[5].start, plan.mpu[5].end,
++		plan.mpu[5].access_permission |
++		((u32)plan.mpu[5].emi_mpu_region << MT6797_MD1_EMI_MPU_REGION_SHIFT)));
++	/* The stage-one temporary region 13 permission is not an exact match. */
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[2].start, plan.mpu[2].end,
++		MT6797_MD1_BRINGUP_STAGE1_REGION2_PERMISSION |
++		(13U << MT6797_MD1_EMI_MPU_REGION_SHIFT)));
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[0].start + SZ_64K, plan.mpu[0].end, region_permission));
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[0].start, plan.mpu[0].end + SZ_64K, region_permission));
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[0].start, plan.mpu[0].end,
++		(plan.mpu[0].access_permission ^ 1) |
++		((u32)plan.mpu[0].emi_mpu_region << MT6797_MD1_EMI_MPU_REGION_SHIFT)));
++	/* An unknown region or an absent plan can never match. */
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(&plan,
++		plan.mpu[0].start, plan.mpu[0].end,
++		plan.mpu[0].access_permission |
++		(9U << MT6797_MD1_EMI_MPU_REGION_SHIFT)));
++	KUNIT_EXPECT_FALSE(test, mt6797_md1_emi_mpu_plan_entry_matches(NULL,
++		plan.mpu[0].start, plan.mpu[0].end, region_permission));
++}
++
++static struct kunit_case mt6797_md1_emi_mpu_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_emi_mpu_exact_order_and_permission),
++	KUNIT_CASE(mt6797_md1_emi_mpu_initial_partial_failure_is_fatal),
++	KUNIT_CASE(mt6797_md1_emi_mpu_stage1_partial_failure_is_fatal),
++	KUNIT_CASE(mt6797_md1_emi_mpu_stage2_failure_is_fatal),
++	KUNIT_CASE(mt6797_md1_emi_mpu_rejects_unpinned_handoff_before_smc),
++	KUNIT_CASE(mt6797_md1_emi_mpu_invalid_continuation_latches_fatal),
++	KUNIT_CASE(mt6797_md1_emi_mpu_plan_match_exact_lk_values),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_emi_mpu_test_suite = {
++	.name = "mt6797-md1-emi-mpu",
++	.test_cases = mt6797_md1_emi_mpu_test_cases,
++};
++
++kunit_test_suite(mt6797_md1_emi_mpu_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-emi-mpu.c b/drivers/soc/mediatek/mt6797-md1-emi-mpu.c
+new file mode 100644
+index 000000000..117129fd1
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-emi-mpu.c
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Default-disabled MT6797 MD1 secure EMI-MPU provider.
++ *
++ * The vendor's mt_emi_mpu_set_region_protection() issues SIP SET 0x82000209
++ * with (start, end, permission | region << 27).  Vendor CCCI and public LK
++ * discard the return register; this provider instead captures it and turns
++ * every nonzero result into an irreversible boot-fatal latch.  There is no
++ * GET/readback or inverse operation because neither is source-backed for MD1.
++ *
++ * LK programs and locks the MD1 regions before hand-off; this device's ATF
++ * then answers any re-SET of a locked region with PERMISSION_DENY, and vendor
++ * CCCI bypasses every one of these secure calls once LK did the setup
++ * (modem_run_env_ready()).  A tuple that exactly matches the attested
++ * LK-locked plan is already committed, so its SET is skipped.  Any mismatch
++ * keeps the strict SET-or-fatal rule above unchanged.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/soc/mediatek/mt6797-md1-emi-mpu.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-observe.h>
++
++
++struct mt6797_md1_emi_mpu {
++	struct device *dev;
++	enum mt6797_md1_emi_mpu_phase phase;
++};
++
++/* This deliberately outlives DT unbind/rebind attempts during one boot. */
++static struct mt6797_md1_emi_mpu_core mt6797_md1_emi_mpu_boot_core =
++	MT6797_MD1_EMI_MPU_CORE_INITIALIZER(mt6797_md1_emi_mpu_boot_core);
++static bool mt6797_md1_emi_mpu_boot_module_pinned;
++static DEFINE_MUTEX(mt6797_md1_emi_mpu_boot_pin_lock);
++
++static int mt6797_md1_emi_mpu_begin(void *context)
++{
++	int ret = 0;
++
++	mutex_lock(&mt6797_md1_emi_mpu_boot_pin_lock);
++	if (!mt6797_md1_emi_mpu_boot_module_pinned) {
++		if (!try_module_get(THIS_MODULE))
++			ret = -ESHUTDOWN;
++		else
++			mt6797_md1_emi_mpu_boot_module_pinned = true;
++	}
++	mutex_unlock(&mt6797_md1_emi_mpu_boot_pin_lock);
++	return ret;
++}
++
++/*
++ * Skip authority: the published LK plan must carry identical values for this
++ * region AND the separate read-only observation must attest that LK locked
++ * the remap/MPU setup.  Missing or rejected evidence means no skip; the
++ * caller then performs the secure SET with its unchanged error contract.
++ */
++static bool mt6797_md1_emi_mpu_lk_locked_match(u64 start, u64 end,
++					       u32 region_permission)
++{
++	struct mt6797_md1_remap_observation observation;
++	struct mt6797_md1_mpu_remap_plan plan;
++
++	if (mt6797_md1_lk_handoff_plan_get(&plan) ||
++	    mt6797_md1_remap_observation_get(&observation))
++		return false;
++	if (observation.classification ||
++	    !observation.attestation.lk_lock_observed ||
++	    !observation.attestation.secure_mpu_unobservable ||
++	    observation.attestation.mode == MT6797_MD1_REMAP_ATTEST_NONE)
++		return false;
++	return mt6797_md1_emi_mpu_plan_entry_matches(&plan, start, end,
++						     region_permission);
++}
++
++static int mt6797_md1_emi_mpu_set(void *context, u64 start, u64 end,
++				  u32 region_permission)
++{
++	struct mt6797_md1_emi_mpu *mpu = context;
++	struct arm_smccc_res res;
++	long status;
++
++	/* Stage one deliberately changed region 13; HS1 must always restore it. */
++	if (mpu->phase != MT6797_MD1_EMI_MPU_STAGE2 &&
++	    mt6797_md1_emi_mpu_lk_locked_match(start, end, region_permission)) {
++		dev_info(mpu->dev,
++			 "MD1 EMI-MPU region %u [%#llx-%#llx] permission %#07x already locked by LK with identical values; skipping secure SET, mirroring vendor bypass\n",
++			 region_permission >> MT6797_MD1_EMI_MPU_REGION_SHIFT,
++			 start, end,
++			 (u32)(region_permission & MT6797_MD1_EMI_MPU_PERMISSION_MASK));
++		return 0;
++	}
++
++	arm_smccc_smc(MT6797_MD1_EMI_MPU_SMC_SET, start, end, region_permission,
++		      0, 0, 0, 0, &res);
++	status = (long)res.a0;
++	if (!status)
++		return 0;
++	if (status < 0 && status >= -MAX_ERRNO)
++		return status;
++	dev_crit(mpu->dev,
++		 "MD1 EMI-MPU SIP status %#lx for region-permission %#x; reboot required\n",
++		 status, region_permission);
++	return -EIO;
++}
++
++static int mt6797_md1_emi_mpu_apply_provider(
++	struct mt6797_md1_emi_mpu *mpu,
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count)
++{
++	int ret;
++
++	mpu->phase = phase;
++	ret = mt6797_md1_emi_mpu_core_apply(&mt6797_md1_emi_mpu_boot_core,
++		mt6797_md1_emi_mpu_begin, mt6797_md1_emi_mpu_set, mpu, plan, phase,
++		entries, count);
++	if (ret)
++		dev_crit(mpu->dev,
++			 "MD1 secure MPU %s failed (%d), state %u; reset/reboot required before any MD1 release\n",
++			 phase == MT6797_MD1_EMI_MPU_INITIAL ? "initial" :
++			 phase == MT6797_MD1_EMI_MPU_STAGE1 ? "stage-one" : "stage-two",
++			 ret, mt6797_md1_emi_mpu_core_state(&mt6797_md1_emi_mpu_boot_core));
++	return ret;
++}
++
++int mt6797_md1_emi_mpu_apply(struct device *consumer,
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count)
++{
++	struct platform_device *pdev;
++	struct device_node *node;
++	struct mt6797_md1_emi_mpu *mpu;
++	int ret;
++
++	if (!consumer || !consumer->of_node)
++		return -EINVAL;
++	node = of_parse_phandle(consumer->of_node, "mediatek,emi-mpu", 0);
++	if (!node)
++		return -EINVAL;
++	pdev = of_find_device_by_node(node);
++	of_node_put(node);
++	if (!pdev)
++		return -EPROBE_DEFER;
++
++	/* Hold the provider's devres-backed state across this one secure call. */
++	device_lock(&pdev->dev);
++	mpu = platform_get_drvdata(pdev);
++	if (!mpu)
++		ret = -EPROBE_DEFER;
++	else
++		ret = mt6797_md1_emi_mpu_apply_provider(mpu, plan, phase, entries,
++						  count);
++	device_unlock(&pdev->dev);
++	put_device(&pdev->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_emi_mpu_apply);
++
++void mt6797_md1_emi_mpu_latch_fatal(void)
++{
++	mt6797_md1_emi_mpu_core_latch_fatal(&mt6797_md1_emi_mpu_boot_core);
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_emi_mpu_latch_fatal);
++
++bool mt6797_md1_emi_mpu_is_fatal(void)
++{
++	return mt6797_md1_emi_mpu_core_state(&mt6797_md1_emi_mpu_boot_core) ==
++		MT6797_MD1_EMI_MPU_FATAL;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_emi_mpu_is_fatal);
++
++static int mt6797_md1_emi_mpu_probe(struct platform_device *pdev)
++{
++	struct mt6797_md1_emi_mpu *mpu;
++
++	if (!device_property_read_bool(&pdev->dev,
++				       "mediatek,experimental-md1-emi-mpu"))
++		return dev_err_probe(&pdev->dev, -EPERM,
++			"MD1 EMI-MPU needs DT configuration\n");
++	if (mt6797_md1_emi_mpu_is_fatal())
++		return dev_err_probe(&pdev->dev, -EUCLEAN,
++			"MD1 EMI-MPU boot latch is fatal; reboot required\n");
++	mpu = devm_kzalloc(&pdev->dev, sizeof(*mpu), GFP_KERNEL);
++	if (!mpu)
++		return -ENOMEM;
++	mpu->dev = &pdev->dev;
++	platform_set_drvdata(pdev, mpu);
++	dev_info(&pdev->dev,
++		 "MD1 secure EMI-MPU provider armed; no transaction is issued by probe\n");
++	return 0;
++}
++
++static const struct of_device_id mt6797_md1_emi_mpu_of_match[] = {
++	{ .compatible = "mediatek,mt6797-md1-emi-mpu" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6797_md1_emi_mpu_of_match);
++
++static struct platform_driver mt6797_md1_emi_mpu_driver = {
++	.probe = mt6797_md1_emi_mpu_probe,
++	.driver = {
++		.name = "mt6797-md1-emi-mpu",
++		.of_match_table = mt6797_md1_emi_mpu_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(mt6797_md1_emi_mpu_driver);
++
++MODULE_DESCRIPTION("Default-disabled one-way MT6797 MD1 secure EMI-MPU provider");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-attest-core.c b/drivers/soc/mediatek/mt6797-md1-remap-attest-core.c
+new file mode 100644
+index 000000000..84ec806de
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-remap-attest-core.c
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware-free MT6797 MD1 remap precondition classifier.
++ *
++ * Public LK writes MD1 bank4 and then sets MD1_LOCK:
++ *   lk/platform/mt6797/ccci_lk_load_img_plat.c:161-229, 813-817
++ * Its 4G branch uses physical low 32 bits; its other branch subtracts
++ * 0x40000000 at :182-202. Both source-selected candidates are compared.
++ */
++
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-attest.h>
++#include <linux/string.h>
++
++int mt6797_md1_remap_attest_plan_validate(
++	const struct mt6797_md1_mpu_remap_plan *plan)
++{
++	if (plan && plan->lk_reported_load_complete &&
++		plan->firmware.header_version >= 4 &&
++		plan->firmware.header_version <= 6 &&
++		plan->firmware.bind_sys_id == 1 &&
++		plan->firmware.region_count >= MT6797_MD1_MPU_PLAN_HEADER_ENTRIES &&
++		plan->firmware.region_count <= MT6797_MD1_CHECK_HEADER_REGION_MAX &&
++		plan->firmware.raw_image_size && plan->firmware.md_memory_size &&
++		plan->firmware.raw_image_size <= plan->firmware.md_memory_size)
++		return 0;
++
++	return -ENODATA;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_remap_attest_plan_validate);
++
++int mt6797_md1_remap_attest_plan_snapshot(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	const struct mt6797_md1_remap_snapshot *snapshot,
++	struct mt6797_md1_remap_attestation *attestation)
++{
++	struct mt6797_md1_remap_attestation result;
++	const struct mt6797_md1_remap_values *values;
++
++	if (!snapshot || !attestation)
++		return -EINVAL;
++	memset(attestation, 0, sizeof(*attestation));
++	if (mt6797_md1_remap_attest_plan_validate(plan))
++		return -ENODATA;
++	if (!(snapshot->lock & MT6797_MD1_REMAP_LOCK_MD1))
++		return -EUCLEAN;
++
++	values = &plan->remap[MT6797_MD1_REMAP_PHYS32];
++	memset(&result, 0, sizeof(result));
++	result.observed = *snapshot;
++	result.lk_lock_observed = true;
++	result.secure_mpu_unobservable = true;
++	if (snapshot->bank4_map0 == values->bank4_map0 &&
++	    snapshot->bank4_map1 == values->bank4_map1) {
++		result.mode = MT6797_MD1_REMAP_ATTEST_PHYS32;
++		*attestation = result;
++		return 0;
++	}
++	values = &plan->remap[MT6797_MD1_REMAP_KERNEL_EMI_40000000];
++	if (snapshot->bank4_map0 != values->bank4_map0 ||
++	    snapshot->bank4_map1 != values->bank4_map1)
++		return -EUCLEAN;
++
++	result.mode = MT6797_MD1_REMAP_ATTEST_KERNEL_EMI_40000000;
++	*attestation = result;
++	return 0;
++}
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-attest-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-remap-attest-kunit-test.c
+new file mode 100644
+index 000000000..b5658383d
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-remap-attest-kunit-test.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hardware-free tests for MT6797 MD1 LK bank4/lock precondition matching. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-attest.h>
++
++static struct mt6797_md1_mpu_remap_plan mt6797_md1_remap_attest_test_plan(void)
++{
++	return (struct mt6797_md1_mpu_remap_plan) {
++		.firmware = {
++			.header_version = 4,
++			.bind_sys_id = 1,
++			.raw_image_size = 0x100000,
++			.md_memory_size = 0x200000,
++			.region_count = MT6797_MD1_MPU_PLAN_HEADER_ENTRIES,
++		},
++		.remap = {
++			[MT6797_MD1_REMAP_PHYS32] = {
++				.bank4_map0 = 0x13579bdf,
++				.bank4_map1 = 0x2468ace1,
++			},
++			[MT6797_MD1_REMAP_KERNEL_EMI_40000000] = {
++				.bank4_map0 = 0xdeadbeef,
++				.bank4_map1 = 0x01234567,
++			},
++		},
++		.lk_reported_load_complete = true,
++	};
++}
++
++static void mt6797_md1_remap_attest_matches_phys32_bank4_and_lock(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_attest_test_plan();
++	struct mt6797_md1_remap_snapshot snapshot = {
++		.bank0_map0 = 0xaaaabbbb,
++		.bank0_map1 = 0xccccdddd,
++		.bank4_map0 = 0x13579bdf,
++		.bank4_map1 = 0x2468ace1,
++		.lock = MT6797_MD1_REMAP_LOCK_MD1,
++	};
++	struct mt6797_md1_remap_attestation attestation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), 0);
++	KUNIT_EXPECT_EQ(test, attestation.mode, MT6797_MD1_REMAP_ATTEST_PHYS32);
++	KUNIT_EXPECT_TRUE(test, attestation.lk_lock_observed);
++	KUNIT_EXPECT_TRUE(test, attestation.secure_mpu_unobservable);
++	KUNIT_EXPECT_EQ(test, attestation.observed.bank0_map0, 0xaaaabbbbU);
++}
++
++static void mt6797_md1_remap_attest_matches_kernel_emi_bank4_and_lock(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_attest_test_plan();
++	struct mt6797_md1_remap_snapshot snapshot = {
++		.bank4_map0 = 0xdeadbeef,
++		.bank4_map1 = 0x01234567,
++		.lock = MT6797_MD1_REMAP_LOCK_MD1,
++	};
++	struct mt6797_md1_remap_attestation attestation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), 0);
++	KUNIT_EXPECT_EQ(test, attestation.mode,
++		MT6797_MD1_REMAP_ATTEST_KERNEL_EMI_40000000);
++}
++
++static void mt6797_md1_remap_attest_refuses_no_lock_or_mismatched_bank4(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_attest_test_plan();
++	struct mt6797_md1_remap_snapshot snapshot = {
++		.bank4_map0 = 0x13579bdf,
++		.bank4_map1 = 0x2468ace1,
++	};
++	struct mt6797_md1_remap_attestation attestation = {
++		.mode = MT6797_MD1_REMAP_ATTEST_PHYS32,
++	};
++
++	KUNIT_EXPECT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), -EUCLEAN);
++	KUNIT_EXPECT_EQ(test, attestation.mode, MT6797_MD1_REMAP_ATTEST_NONE);
++	snapshot.lock = MT6797_MD1_REMAP_LOCK_MD1;
++	snapshot.bank4_map0 = 0;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), -EUCLEAN);
++	KUNIT_EXPECT_EQ(test, attestation.mode, MT6797_MD1_REMAP_ATTEST_NONE);
++}
++
++static void mt6797_md1_remap_attest_refuses_unvalidated_lk_plan(struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_attest_test_plan();
++	struct mt6797_md1_remap_snapshot snapshot = {
++		.bank4_map0 = 0x13579bdf,
++		.bank4_map1 = 0x2468ace1,
++		.lock = MT6797_MD1_REMAP_LOCK_MD1,
++	};
++	struct mt6797_md1_remap_attestation attestation;
++
++	plan.lk_reported_load_complete = false;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), -ENODATA);
++	KUNIT_EXPECT_EQ(test, attestation.mode, MT6797_MD1_REMAP_ATTEST_NONE);
++	plan.lk_reported_load_complete = true;
++	plan.firmware.raw_image_size = plan.firmware.md_memory_size + 1;
++	KUNIT_EXPECT_EQ(test, mt6797_md1_remap_attest_plan_snapshot(&plan, &snapshot,
++									&attestation), -ENODATA);
++	KUNIT_EXPECT_EQ(test, attestation.mode, MT6797_MD1_REMAP_ATTEST_NONE);
++}
++
++static struct kunit_case mt6797_md1_remap_attest_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_remap_attest_matches_phys32_bank4_and_lock),
++	KUNIT_CASE(mt6797_md1_remap_attest_matches_kernel_emi_bank4_and_lock),
++	KUNIT_CASE(mt6797_md1_remap_attest_refuses_no_lock_or_mismatched_bank4),
++	KUNIT_CASE(mt6797_md1_remap_attest_refuses_unvalidated_lk_plan),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_remap_attest_test_suite = {
++	.name = "mt6797-md1-remap-attest",
++	.test_cases = mt6797_md1_remap_attest_test_cases,
++};
++kunit_test_suite(mt6797_md1_remap_attest_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-observe-core.c b/drivers/soc/mediatek/mt6797-md1-remap-observe-core.c
+new file mode 100644
+index 000000000..da134460a
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-remap-observe-core.c
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hardware-neutral half of the MT6797 MD1 remap observer.
++ *
++ * It makes exactly five caller-provided reads. It has no MMIO mapping and no
++ * write-capable callback. The platform adapter is separately DT+cmdline gated.
++ */
++
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-observe.h>
++#include <linux/string.h>
++
++int mt6797_md1_remap_observe(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	mt6797_md1_remap_read_fn read, void *context,
++	struct mt6797_md1_remap_observation *observation)
++{
++	struct mt6797_md1_remap_observation result;
++	int ret;
++
++	if (!read || !observation)
++		return -EINVAL;
++	memset(observation, 0, sizeof(*observation));
++
++	ret = mt6797_md1_remap_attest_plan_validate(plan);
++	if (ret)
++		return ret;
++
++	memset(&result, 0, sizeof(result));
++	result.snapshot.bank0_map0 = read(context,
++		MT6797_MD1_REMAP_BANK0_MAP0_OFFSET);
++	result.snapshot.bank0_map1 = read(context,
++		MT6797_MD1_REMAP_BANK0_MAP1_OFFSET);
++	result.snapshot.bank4_map0 = read(context,
++		MT6797_MD1_REMAP_BANK4_MAP0_OFFSET);
++	result.snapshot.bank4_map1 = read(context,
++		MT6797_MD1_REMAP_BANK4_MAP1_OFFSET);
++	result.snapshot.lock = read(context, MT6797_MD1_REMAP_LOCK_OFFSET);
++	result.classification = mt6797_md1_remap_attest_plan_snapshot(plan,
++		&result.snapshot, &result.attestation);
++	result.observed = true;
++	*observation = result;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_remap_observe);
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-observe-kunit-test.c b/drivers/soc/mediatek/mt6797-md1-remap-observe-kunit-test.c
+new file mode 100644
+index 000000000..032cfbab4
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-remap-observe-kunit-test.c
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Fake-read tests for the MT6797 MD1 remap observer core. */
++
++#include <kunit/test.h>
++#include <linux/errno.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-observe.h>
++#include <linux/string.h>
++
++struct mt6797_md1_remap_observe_fake {
++	u32 values[5];
++	u32 offsets[5];
++	unsigned int reads;
++};
++
++static struct mt6797_md1_mpu_remap_plan mt6797_md1_remap_observe_test_plan(void)
++{
++	return (struct mt6797_md1_mpu_remap_plan) {
++		.firmware = {
++			.header_version = 4,
++			.bind_sys_id = 1,
++			.raw_image_size = 0x100000,
++			.md_memory_size = 0x200000,
++			.region_count = MT6797_MD1_MPU_PLAN_HEADER_ENTRIES,
++		},
++		.remap = {
++			[MT6797_MD1_REMAP_PHYS32] = {
++				.bank4_map0 = 0x13579bdf,
++				.bank4_map1 = 0x2468ace1,
++			},
++			[MT6797_MD1_REMAP_KERNEL_EMI_40000000] = {
++				.bank4_map0 = 0xdeadbeef,
++				.bank4_map1 = 0x01234567,
++			},
++		},
++		.lk_reported_load_complete = true,
++	};
++}
++
++static u32 mt6797_md1_remap_observe_fake_read(void *context, u32 offset)
++{
++	struct mt6797_md1_remap_observe_fake *fake = context;
++
++	if (WARN_ON_ONCE(fake->reads >= ARRAY_SIZE(fake->values)))
++		return 0;
++	fake->offsets[fake->reads] = offset;
++	return fake->values[fake->reads++];
++}
++
++static void mt6797_md1_remap_observe_expect_offsets(struct kunit *test,
++	const struct mt6797_md1_remap_observe_fake *fake)
++{
++	static const u32 expected[] = {
++		MT6797_MD1_REMAP_BANK0_MAP0_OFFSET,
++		MT6797_MD1_REMAP_BANK0_MAP1_OFFSET,
++		MT6797_MD1_REMAP_BANK4_MAP0_OFFSET,
++		MT6797_MD1_REMAP_BANK4_MAP1_OFFSET,
++		MT6797_MD1_REMAP_LOCK_OFFSET,
++	};
++	unsigned int i;
++
++	KUNIT_ASSERT_EQ(test, fake->reads, ARRAY_SIZE(expected));
++	for (i = 0; i < ARRAY_SIZE(expected); i++)
++		KUNIT_EXPECT_EQ(test, fake->offsets[i], expected[i]);
++}
++
++static void mt6797_md1_remap_observe_phys32_is_exactly_five_reads(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_observe_test_plan();
++	struct mt6797_md1_remap_observe_fake fake = {
++		.values = { 0xaaaabbbb, 0xccccdddd, 0x13579bdf, 0x2468ace1,
++				    MT6797_MD1_REMAP_LOCK_MD1 },
++	};
++	struct mt6797_md1_remap_observation observation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_observe(&plan,
++		mt6797_md1_remap_observe_fake_read, &fake, &observation), 0);
++	mt6797_md1_remap_observe_expect_offsets(test, &fake);
++	KUNIT_EXPECT_TRUE(test, observation.observed);
++	KUNIT_EXPECT_EQ(test, observation.classification, 0);
++	KUNIT_EXPECT_EQ(test, observation.attestation.mode,
++		MT6797_MD1_REMAP_ATTEST_PHYS32);
++	KUNIT_EXPECT_EQ(test, observation.snapshot.bank0_map0, 0xaaaabbbbU);
++}
++
++static void mt6797_md1_remap_observe_kernel_emi_is_classified(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_observe_test_plan();
++	struct mt6797_md1_remap_observe_fake fake = {
++		.values = { 0, 0, 0xdeadbeef, 0x01234567,
++				    MT6797_MD1_REMAP_LOCK_MD1 },
++	};
++	struct mt6797_md1_remap_observation observation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_observe(&plan,
++		mt6797_md1_remap_observe_fake_read, &fake, &observation), 0);
++	mt6797_md1_remap_observe_expect_offsets(test, &fake);
++	KUNIT_EXPECT_EQ(test, observation.classification, 0);
++	KUNIT_EXPECT_EQ(test, observation.attestation.mode,
++		MT6797_MD1_REMAP_ATTEST_KERNEL_EMI_40000000);
++}
++
++static void mt6797_md1_remap_observe_keeps_raw_rejected_lock_evidence(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_observe_test_plan();
++	struct mt6797_md1_remap_observe_fake fake = {
++		.values = { 1, 2, 0x13579bdf, 0x2468ace1, 0 },
++	};
++	struct mt6797_md1_remap_observation observation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_observe(&plan,
++		mt6797_md1_remap_observe_fake_read, &fake, &observation), 0);
++	mt6797_md1_remap_observe_expect_offsets(test, &fake);
++	KUNIT_EXPECT_TRUE(test, observation.observed);
++	KUNIT_EXPECT_EQ(test, observation.classification, -EUCLEAN);
++	KUNIT_EXPECT_EQ(test, observation.snapshot.bank4_map0, 0x13579bdfU);
++	KUNIT_EXPECT_EQ(test, observation.attestation.mode,
++		MT6797_MD1_REMAP_ATTEST_NONE);
++}
++
++static void mt6797_md1_remap_observe_keeps_raw_mismatch_evidence(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_observe_test_plan();
++	struct mt6797_md1_remap_observe_fake fake = {
++		.values = { 1, 2, 3, 4, MT6797_MD1_REMAP_LOCK_MD1 },
++	};
++	struct mt6797_md1_remap_observation observation;
++
++	KUNIT_ASSERT_EQ(test, mt6797_md1_remap_observe(&plan,
++		mt6797_md1_remap_observe_fake_read, &fake, &observation), 0);
++	mt6797_md1_remap_observe_expect_offsets(test, &fake);
++	KUNIT_EXPECT_EQ(test, observation.classification, -EUCLEAN);
++	KUNIT_EXPECT_EQ(test, observation.snapshot.bank4_map1, 4U);
++	KUNIT_EXPECT_EQ(test, observation.attestation.mode,
++		MT6797_MD1_REMAP_ATTEST_NONE);
++}
++
++static void mt6797_md1_remap_observe_rejects_plan_before_any_read(
++	struct kunit *test)
++{
++	struct mt6797_md1_mpu_remap_plan plan = mt6797_md1_remap_observe_test_plan();
++	struct mt6797_md1_remap_observe_fake fake;
++	struct mt6797_md1_remap_observation observation = {
++		.observed = true,
++	};
++
++	plan.lk_reported_load_complete = false;
++	memset(&fake, 0, sizeof(fake));
++	KUNIT_EXPECT_EQ(test, mt6797_md1_remap_observe(&plan,
++		mt6797_md1_remap_observe_fake_read, &fake, &observation), -ENODATA);
++	KUNIT_EXPECT_EQ(test, fake.reads, 0U);
++	KUNIT_EXPECT_FALSE(test, observation.observed);
++}
++
++static struct kunit_case mt6797_md1_remap_observe_test_cases[] = {
++	KUNIT_CASE(mt6797_md1_remap_observe_phys32_is_exactly_five_reads),
++	KUNIT_CASE(mt6797_md1_remap_observe_kernel_emi_is_classified),
++	KUNIT_CASE(mt6797_md1_remap_observe_keeps_raw_rejected_lock_evidence),
++	KUNIT_CASE(mt6797_md1_remap_observe_keeps_raw_mismatch_evidence),
++	KUNIT_CASE(mt6797_md1_remap_observe_rejects_plan_before_any_read),
++	{}
++};
++
++static struct kunit_suite mt6797_md1_remap_observe_test_suite = {
++	.name = "mt6797-md1-remap-observe",
++	.test_cases = mt6797_md1_remap_observe_test_cases,
++};
++kunit_test_suite(mt6797_md1_remap_observe_test_suite);
++
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/mt6797-md1-remap-observe.c b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+new file mode 100644
+index 000000000..8ebb63732
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6797-md1-remap-observe.c
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Explicitly gated MT6797 MD1 infracfg remap/lock observer.
++ *
++ * The 3.18 vendor CCCI source maps infracfg-AO and names bank0/bank4 offsets
++ * at drivers/misc/mediatek/eccci/mt6797/ccci_platform.c:183-187. Public LK
++ * identifies the MD1 persistent lock at 0x10001f80 bit 16 and writes it only
++ * after its remap work: lk/platform/mt6797/ccci_lk_load_img_plat.c:72-90,
++ * 208-229, 813-817. This driver samples those public words only after the
++ * separate LK hand-off probe has published a validated diagnostic plan.
++ *
++ * It never writes the map or lock. It contains no MPU/SMC, WDT, reset, power,
++ * clock, PLL, CCIF, firmware, partition, CLDMA, DMA, transport, SIM, RF, or
++ * boot-vector operation. A read cannot make a fabric wedge recoverable, so a
++ * log line is emitted before and after each individual read.
++ */
++
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
++#include <linux/soc/mediatek/mt6797-md1-remap-observe.h>
++
++#define MT6797_MD1_INFRACFG_AO_BASE	0x10001000
++#define MT6797_MD1_INFRACFG_AO_SIZE	0x1000
++
++
++struct mt6797_md1_remap_observe_io {
++	struct device *dev;
++	void __iomem *base;
++};
++
++static DEFINE_MUTEX(mt6797_md1_remap_observation_lock);
++static struct mt6797_md1_remap_observation mt6797_md1_remap_observation;
++
++int mt6797_md1_remap_observation_get(
++	struct mt6797_md1_remap_observation *observation)
++{
++	if (!observation)
++		return -EINVAL;
++
++	mutex_lock(&mt6797_md1_remap_observation_lock);
++	*observation = mt6797_md1_remap_observation;
++	mutex_unlock(&mt6797_md1_remap_observation_lock);
++	return observation->observed ? 0 : -ENODATA;
++}
++EXPORT_SYMBOL_GPL(mt6797_md1_remap_observation_get);
++
++static u32 mt6797_md1_remap_observe_read(void *context, u32 offset)
++{
++	struct mt6797_md1_remap_observe_io *io = context;
++	u32 value;
++
++	dev_info(io->dev, "before MD1 remap read offset=%#x\n", offset);
++	value = readl(io->base + offset);
++	dev_info(io->dev, "after MD1 remap read offset=%#x value=%#08x\n",
++		 offset, value);
++	return value;
++}
++
++static const char *mt6797_md1_remap_mode_name(
++	enum mt6797_md1_remap_attested_mode mode)
++{
++	switch (mode) {
++	case MT6797_MD1_REMAP_ATTEST_PHYS32:
++		return "phys32";
++	case MT6797_MD1_REMAP_ATTEST_KERNEL_EMI_40000000:
++		return "kernel-emi-40000000";
++	default:
++		return "none";
++	}
++}
++
++static int mt6797_md1_remap_observe_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_remap_observation observation;
++	struct mt6797_md1_remap_observe_io io;
++	const struct resource *res;
++	void __iomem *base;
++	int ret;
++
++	if (!device_property_read_bool(dev,
++		"mediatek,experimental-md1-remap-observe") ||
++	    !device_property_read_bool(dev,
++		"mediatek,stage-lk-remap-observe-read-only"))
++		return dev_err_probe(dev, -EPERM,
++			"remap observer requires read-only DT configuration\n");
++
++	/* Do not map or read infracfg until the other gate has validated LK data. */
++	ret = mt6797_md1_lk_handoff_plan_get(&plan);
++	if (ret == -ENODATA)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++			"waiting for validated LK hand-off plan\n");
++	if (ret)
++		return dev_err_probe(dev, ret, "could not copy LK hand-off plan\n");
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "infracfg-ao");
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "missing infracfg-ao resource\n");
++	if (res->start != MT6797_MD1_INFRACFG_AO_BASE ||
++	    resource_size(res) != MT6797_MD1_INFRACFG_AO_SIZE)
++		return dev_err_probe(dev, -EINVAL,
++			"infracfg-ao must be %08x/%#x\n",
++			MT6797_MD1_INFRACFG_AO_BASE, MT6797_MD1_INFRACFG_AO_SIZE);
++
++	base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!base)
++		return -ENOMEM;
++	io = (struct mt6797_md1_remap_observe_io) {
++		.dev = dev,
++		.base = base,
++	};
++	ret = mt6797_md1_remap_observe(&plan, mt6797_md1_remap_observe_read,
++					&io, &observation);
++	if (ret)
++		return dev_err_probe(dev, ret,
++			"remap observer rejected LK plan before any MMIO read\n");
++
++	mutex_lock(&mt6797_md1_remap_observation_lock);
++	mt6797_md1_remap_observation = observation;
++	mutex_unlock(&mt6797_md1_remap_observation_lock);
++	if (observation.classification)
++		dev_warn(dev,
++			 "MD1 remap observed bank0=%08x/%08x bank4=%08x/%08x lock=%08x; classifier rejected=%d, no write\n",
++			 observation.snapshot.bank0_map0, observation.snapshot.bank0_map1,
++			 observation.snapshot.bank4_map0, observation.snapshot.bank4_map1,
++			 observation.snapshot.lock, observation.classification);
++	else
++		dev_info(dev,
++			 "MD1 remap observed bank0=%08x/%08x bank4=%08x/%08x lock=%08x; LK-shaped locked mode=%s, no ownership or write\n",
++			 observation.snapshot.bank0_map0, observation.snapshot.bank0_map1,
++			 observation.snapshot.bank4_map0, observation.snapshot.bank4_map1,
++			 observation.snapshot.lock,
++			 mt6797_md1_remap_mode_name(observation.attestation.mode));
++
++	return 0;
++}
++
++static const struct of_device_id mt6797_md1_remap_observe_of_match[] = {
++	{ .compatible = "mediatek,mt6797-md1-remap-observe" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6797_md1_remap_observe_of_match);
++
++static struct platform_driver mt6797_md1_remap_observe_driver = {
++	.probe = mt6797_md1_remap_observe_probe,
++	.driver = {
++		.name = "mt6797-md1-remap-observe",
++		.of_match_table = mt6797_md1_remap_observe_of_match,
++	},
++};
++module_platform_driver(mt6797_md1_remap_observe_driver);
++
++MODULE_DESCRIPTION("Explicitly gated read-only MT6797 MD1 remap observer");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/soc/mediatek/mt6797-md1-boot-status-observe.h b/include/linux/soc/mediatek/mt6797-md1-boot-status-observe.h
+new file mode 100644
+index 000000000..f7f5ff4dc
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-boot-status-observe.h
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Read-only evidence from the separately gated MT6797 boot-status observer. */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_BOOT_STATUS_OBSERVE_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_BOOT_STATUS_OBSERVE_H
++
++#include <linux/types.h>
++
++enum mt6797_md1_power_state {
++	MT6797_MD1_POWER_INCONSISTENT,
++	MT6797_MD1_POWER_COLD_OFF,
++	MT6797_MD1_POWERED_DOMAIN_RESET_HELD,
++	MT6797_MD1_POWERED_DOMAIN_RESET_DEASSERTED,
++};
++
++struct mt6797_md1_power_snapshot {
++	u32 poweron_config;
++	u32 pwr_status;
++	u32 pwr_status_2nd;
++	u32 md1_pwr_con;
++	u32 md_ext_buck_iso;
++	u32 infra_protect_en;
++	u32 infra_protect_sta;
++	u32 infra_srcclkena;
++};
++
++struct mt6797_md1_boot_status_evidence {
++	u8 stats0_samples;
++	u8 stats1_samples;
++	u32 stats0_final;
++	u32 stats1_final;
++	struct mt6797_md1_power_snapshot power;
++	enum mt6797_md1_power_state power_state;
++	bool active_pg_cold_consistent;
++	bool observed;
++};
++
++/* Returns -ENODATA until the independent observer has completed all reads. */
++int mt6797_md1_boot_status_evidence_get(
++	struct mt6797_md1_boot_status_evidence *evidence);
++
++enum mt6797_md1_power_state
++mt6797_md1_power_state_classify(const struct mt6797_md1_power_snapshot *snapshot,
++				bool *cold_consistent);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_BOOT_STATUS_OBSERVE_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-bringup-fence.h b/include/linux/soc/mediatek/mt6797-md1-bringup-fence.h
+new file mode 100644
+index 000000000..c57ae58ec
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-bringup-fence.h
+@@ -0,0 +1,146 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 source-order bring-up fence.
++ *
++ * This is a hardware-neutral transaction core.  It deliberately supplies no
++ * MMIO, regmap, clock, reset, DMA, CCIF, CLDMA, firmware or platform-driver
++ * implementation.  In particular, READY_FOR_BOOT_VECTOR is only a terminal
++ * review state: this API contains no boot-vector release callback.
++ *
++ * Vendor order recorded here:
++ *   ccci_modem.c:215-216              remap during MD layout setup
++ *   ccci_platform.c:362-505           initial ROM/shared MPU, then CCIF clear
++ *   cldma_platform.c:821-840          source clock, then PLL init
++ *   ccci_platform.c:507-577           reset-held stage-one MPU
++ *   modem_cldma.c:2156,2161-2167      power, stage-one MPU, boot release
++ *   port_proxy.c:1636-1659            later stage-two MPU, after boot release
++ * The boot release at the last cited line is intentionally outside this API.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_BRINGUP_FENCE_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_BRINGUP_FENCE_H
++
++#include <linux/mutex.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++#include <linux/types.h>
++
++#define MT6797_MD1_BRINGUP_FENCE_ABI		1
++
++/*
++ * The 3.18 MD1 PLL loops have no timeout.  This is a mainline containment
++ * bound for a future backend, not a claimed vendor timeout or MMIO guarantee.
++ */
++#define MT6797_MD1_BRINGUP_MAX_PLL_POLLS	100
++
++/*
++ * ccci_set_mem_access_protection() applies header region 0 (EMI region 11)
++ * and shared memory (EMI region 7) before CCIF.  After power-on,
++ * ccci_set_mem_access_protection_1st_stage() applies header regions 1..4.
++ * Its header region 2 (EMI region 13) has this temporary hard-coded
++ * permission until port_proxy_md_hs1_msg_notify() performs stage two.  The
++ * latter is post-release and intentionally has no representation here.
++ */
++#define MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES	2
++#define MT6797_MD1_BRINGUP_STAGE1_MPU_ENTRIES	4
++#define MT6797_MD1_BRINGUP_STAGE1_REGION2_PERMISSION	0x0016db44
++
++enum mt6797_md1_bringup_state {
++	MT6797_MD1_BRINGUP_OFF,
++	MT6797_MD1_BRINGUP_PREPARED,
++	MT6797_MD1_BRINGUP_REMAP_APPLIED,
++	MT6797_MD1_BRINGUP_INITIAL_MPU_APPLIED,
++	MT6797_MD1_BRINGUP_CCIF_CLEARED,
++	MT6797_MD1_BRINGUP_POWERED_RESET_HELD,
++	MT6797_MD1_BRINGUP_SRC_CLK_ENABLED,
++	MT6797_MD1_BRINGUP_PLL_READY,
++	MT6797_MD1_BRINGUP_STAGE1_MPU_APPLIED,
++	MT6797_MD1_BRINGUP_READY_FOR_BOOT_VECTOR,
++	MT6797_MD1_BRINGUP_FENCED,
++};
++
++/* Values captured before or after a future CCIF clear implementation. */
++struct mt6797_md1_ccif_observation {
++	u32 ap_busy;
++	u32 md_busy;
++	u32 ap_ack;
++	u32 md_ack;
++	u32 ap_sram_nonzero_words;
++	u32 md_sram_nonzero_words;
++};
++
++/*
++ * These are independently-attested ownership facts, not observations this
++ * core can manufacture.  The core refuses to call any backend unless every
++ * fact is explicit.  A future MMIO owner must establish each one separately.
++ */
++struct mt6797_md1_bringup_authorization {
++	bool lk_firmware_contract_valid;
++	bool mpu_owner_and_failure_fence;
++	bool remap_owner_and_failure_fence;
++	bool power_reset_owner_and_failure_fence;
++	bool clock_owner_and_bounded_pll;
++	bool ccif_owner_and_destructive_clear_fence;
++};
++
++/*
++ * Every callback is supplied by a future owner. There is intentionally no
++ * boot_vector_release member. enable_srcclk occurs after reset-held power and
++ * before PLL observations. power_off_reset_held must leave reset held even
++ * when its first cleanup action fails; restore_remap must best-effort restore
++ * the snapshot captured by apply_remap whenever a transaction fails after an
++ * attempted remap.  The core permanently fences the object regardless of any
++ * cleanup return value.
++ */
++struct mt6797_md1_bringup_ops {
++	u32 abi;
++	int (*apply_remap)(void *context,
++			   const struct mt6797_md1_remap_values *values);
++	int (*restore_remap)(void *context);
++	int (*apply_initial_mpu)(void *context,
++			       const struct mt6797_md1_mpu_remap_plan *plan,
++			       const struct mt6797_md1_mpu_plan_entry *entries,
++			       size_t count);
++	/* One-way secure MPU transactions need a reset/reboot after any attempt. */
++	void (*mpu_latch_fatal)(void *context);
++	int (*ccif_observe)(void *context,
++			    struct mt6797_md1_ccif_observation *observation);
++	int (*ccif_clear)(void *context);
++	int (*ccif_verify_cleared)(void *context,
++			     const struct mt6797_md1_ccif_observation *before,
++			     const struct mt6797_md1_ccif_observation *after);
++	int (*power_on_reset_held)(void *context);
++	int (*enable_srcclk)(void *context);
++	int (*pll_poll)(void *context);
++	int (*apply_stage1_mpu)(void *context,
++				const struct mt6797_md1_mpu_remap_plan *plan,
++				const struct mt6797_md1_mpu_plan_entry *entries,
++				size_t count);
++	int (*power_off_reset_held)(void *context);
++};
++
++struct mt6797_md1_bringup_fence {
++	const struct mt6797_md1_bringup_ops *ops;
++	void *context;
++	struct mutex lock;
++	struct mt6797_md1_mpu_remap_plan plan;
++	struct mt6797_md1_mpu_plan_entry
++		initial_mpu[MT6797_MD1_BRINGUP_INITIAL_MPU_ENTRIES];
++	struct mt6797_md1_mpu_plan_entry
++		stage1_mpu[MT6797_MD1_BRINGUP_STAGE1_MPU_ENTRIES];
++	struct mt6797_md1_ccif_observation ccif_before;
++	struct mt6797_md1_ccif_observation ccif_after;
++	enum mt6797_md1_remap_mode remap_mode;
++	enum mt6797_md1_bringup_state state;
++	int last_error;
++};
++
++int mt6797_md1_bringup_fence_init(struct mt6797_md1_bringup_fence *fence,
++	const struct mt6797_md1_bringup_ops *ops, void *context);
++int mt6797_md1_bringup_fence_prepare(struct mt6797_md1_bringup_fence *fence,
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_remap_mode remap_mode,
++	const struct mt6797_md1_bringup_authorization *authorization);
++int mt6797_md1_bringup_fence_run(struct mt6797_md1_bringup_fence *fence);
++enum mt6797_md1_bringup_state
++mt6797_md1_bringup_fence_state(struct mt6797_md1_bringup_fence *fence);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_BRINGUP_FENCE_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-emi-mpu.h b/include/linux/soc/mediatek/mt6797-md1-emi-mpu.h
+new file mode 100644
+index 000000000..5ab902f5a
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-emi-mpu.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 secure EMI-MPU provider contract.
++ *
++ * The vendor MD1 operation is the secure-monitor SET transaction.  It has
++ * neither a source-backed readback nor an inverse.  This interface therefore
++ * treats the first attempted SMC as a boot-lifetime commitment: any failed or
++ * incomplete sequence is fatal and requires a reset/reboot before another
++ * MD1 MPU sequence can be considered.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_EMI_MPU_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_EMI_MPU_H
++
++#include <linux/bits.h>
++#include <linux/mutex.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++
++struct device;
++
++#define MT6797_MD1_EMI_MPU_ABI		1
++#define MT6797_MD1_EMI_MPU_SMC_SET	0x82000209
++#define MT6797_MD1_EMI_MPU_PERMISSION_MASK	GENMASK(26, 0)
++#define MT6797_MD1_EMI_MPU_REGION_SHIFT	27
++
++enum mt6797_md1_emi_mpu_phase {
++	MT6797_MD1_EMI_MPU_INITIAL,
++	MT6797_MD1_EMI_MPU_STAGE1,
++	MT6797_MD1_EMI_MPU_STAGE2,
++};
++
++enum mt6797_md1_emi_mpu_state {
++	MT6797_MD1_EMI_MPU_IDLE,
++	MT6797_MD1_EMI_MPU_INITIAL_COMMITTED,
++	MT6797_MD1_EMI_MPU_STAGE1_COMMITTED,
++	MT6797_MD1_EMI_MPU_STAGE2_COMMITTED,
++	MT6797_MD1_EMI_MPU_FATAL,
++};
++
++/* The callback returns the captured, normalized SIP result for one region. */
++typedef int (*mt6797_md1_emi_mpu_set_fn)(void *context, u64 start, u64 end,
++					 u32 region_permission);
++typedef int (*mt6797_md1_emi_mpu_begin_fn)(void *context);
++
++struct mt6797_md1_emi_mpu_core {
++	struct mutex lock;
++	enum mt6797_md1_emi_mpu_state state;
++};
++
++#define MT6797_MD1_EMI_MPU_CORE_INITIALIZER(core) \
++	{ .lock = __MUTEX_INITIALIZER((core).lock) }
++
++void mt6797_md1_emi_mpu_core_init(struct mt6797_md1_emi_mpu_core *core);
++/*
++ * Value-only answer: does one secure-SET tuple exactly equal the validated
++ * LK plan entry for its region?  This grants no skip authority by itself;
++ * the provider additionally requires the attested LK-locked observation.
++ */
++bool mt6797_md1_emi_mpu_plan_entry_matches(
++	const struct mt6797_md1_mpu_remap_plan *plan, u64 start, u64 end,
++	u32 region_permission);
++int mt6797_md1_emi_mpu_core_apply(struct mt6797_md1_emi_mpu_core *core,
++	mt6797_md1_emi_mpu_begin_fn begin, mt6797_md1_emi_mpu_set_fn set,
++	void *context, const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count);
++void mt6797_md1_emi_mpu_core_latch_fatal(struct mt6797_md1_emi_mpu_core *core);
++enum mt6797_md1_emi_mpu_state
++mt6797_md1_emi_mpu_core_state(struct mt6797_md1_emi_mpu_core *core);
++
++/*
++ * The platform implementation finds the provider through a consumer's
++ * mediatek,emi-mpu phandle.  It performs no action until both its disabled DT
++ * node and its read-only module gate have been enabled.
++ */
++int mt6797_md1_emi_mpu_apply(struct device *consumer,
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	enum mt6797_md1_emi_mpu_phase phase,
++	const struct mt6797_md1_mpu_plan_entry *entries, size_t count);
++void mt6797_md1_emi_mpu_latch_fatal(void);
++bool mt6797_md1_emi_mpu_is_fatal(void);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_EMI_MPU_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-remap-attest.h b/include/linux/soc/mediatek/mt6797-md1-remap-attest.h
+new file mode 100644
+index 000000000..d771ff313
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-remap-attest.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 LK remap precondition classifier.
++ *
++ * This is data-only. It classifies a separately acquired snapshot against the
++ * already validated LK diagnostic plan; it has no MMIO, DT, SMC, MPU, remap
++ * writer, clock, power, reset, WDT, partition, firmware, or boot-vector path.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_ATTEST_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_ATTEST_H
++
++#include <linux/bits.h>
++#include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
++#include <linux/types.h>
++
++#define MT6797_MD1_REMAP_LOCK_OFFSET		0xf80
++#define MT6797_MD1_REMAP_LOCK_MD1		BIT(16)
++
++enum mt6797_md1_remap_attested_mode {
++	MT6797_MD1_REMAP_ATTEST_NONE,
++	MT6797_MD1_REMAP_ATTEST_PHYS32,
++	MT6797_MD1_REMAP_ATTEST_KERNEL_EMI_40000000,
++};
++
++/* Values must come from a future independently reviewed read-only observer. */
++struct mt6797_md1_remap_snapshot {
++	u32 bank0_map0;
++	u32 bank0_map1;
++	u32 bank4_map0;
++	u32 bank4_map1;
++	u32 lock;
++};
++
++/* A match says only that public-LK-shaped bank4/lock evidence was observed. */
++struct mt6797_md1_remap_attestation {
++	struct mt6797_md1_remap_snapshot observed;
++	enum mt6797_md1_remap_attested_mode mode;
++	bool lk_lock_observed;
++	/* MT6797 MD1 secure MPU has no source-backed readback contract. */
++	bool secure_mpu_unobservable;
++};
++
++int mt6797_md1_remap_attest_plan_snapshot(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	const struct mt6797_md1_remap_snapshot *snapshot,
++	struct mt6797_md1_remap_attestation *attestation);
++
++/* Reject any plan that does not have the validated-LK plan shape. */
++int mt6797_md1_remap_attest_plan_validate(
++	const struct mt6797_md1_mpu_remap_plan *plan);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_ATTEST_H */
+diff --git a/include/linux/soc/mediatek/mt6797-md1-remap-observe.h b/include/linux/soc/mediatek/mt6797-md1-remap-observe.h
+new file mode 100644
+index 000000000..429920018
+--- /dev/null
++++ b/include/linux/soc/mediatek/mt6797-md1-remap-observe.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6797 MD1 read-only infracfg remap observer.
++ *
++ * The only hardware operation represented here is a caller-supplied 32-bit
++ * read. There is intentionally no writer, RMW, lock, MPU, WDT, power, reset,
++ * CCIF, clock, partition, firmware, transport, or boot-vector operation.
++ */
++#ifndef __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_OBSERVE_H
++#define __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_OBSERVE_H
++
++#include <linux/soc/mediatek/mt6797-md1-remap-attest.h>
++#include <linux/types.h>
++
++/*
++ * Public LK and the MT6797 vendor CCCI source agree on these infracfg-AO
++ * offsets. See ccci_lk_load_img_plat.c:72-90 and ccci_platform.c:183-187.
++ */
++#define MT6797_MD1_REMAP_BANK0_MAP0_OFFSET	0x300
++#define MT6797_MD1_REMAP_BANK0_MAP1_OFFSET	0x304
++#define MT6797_MD1_REMAP_BANK4_MAP0_OFFSET	0x310
++#define MT6797_MD1_REMAP_BANK4_MAP1_OFFSET	0x314
++
++typedef u32 (*mt6797_md1_remap_read_fn)(void *context, u32 offset);
++
++/* Raw read evidence is retained even when the classifier rejects it. */
++struct mt6797_md1_remap_observation {
++	struct mt6797_md1_remap_snapshot snapshot;
++	struct mt6797_md1_remap_attestation attestation;
++	int classification;
++	bool observed;
++};
++
++/*
++ * Validate the LK plan before calling @read, then acquire exactly bank0,
++ * bank4 and MD1 lock in the listed order. A valid but non-matching snapshot
++ * returns zero and reports the classifier result in @observation; that result
++ * is evidence of refusal, never an instruction to write a replacement map.
++ */
++int mt6797_md1_remap_observe(
++	const struct mt6797_md1_mpu_remap_plan *plan,
++	mt6797_md1_remap_read_fn read, void *context,
++	struct mt6797_md1_remap_observation *observation);
++
++/* Copy the one-shot platform observation; this grants no control authority. */
++int mt6797_md1_remap_observation_get(
++	struct mt6797_md1_remap_observation *observation);
++
++#endif /* __LINUX_SOC_MEDIATEK_MT6797_MD1_REMAP_OBSERVE_H */
+-- 
+2.43.0
+

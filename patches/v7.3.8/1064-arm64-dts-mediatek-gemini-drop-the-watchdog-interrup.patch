@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] arm64: dts: mediatek: gemini: drop the watchdog interrupt
+
+With an interrupt, the watchdog driver uses the dual mode: it interrupts
+after half of the timeout, and resets later. The modem's start refuses that
+mode, since its recovery depends on a plain reset.
+
+A hang now resets the device after 31 s without an earlier report.
+
+[gemini-pda-linux: removes the property here, where the source deletes it
+from an included file.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
+index d9d7dbe04..8302b03cf 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6797-gemini-pda.dts
+@@ -483,10 +483,6 @@ bmi160_candidate: bmi160@69 {
+ 	};
+ };
+ 
+-&watchdog {
+-	interrupts = <GIC_SPI 137 IRQ_TYPE_EDGE_FALLING>;
+-};
+-
+ &pio {
+ 	keyboard_soc_pins: keyboard-soc-pins {
+ 		pins-reset {
+-- 
+2.43.0
+

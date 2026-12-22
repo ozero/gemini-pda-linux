@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] watchdog: mtk_wdt: let a driver check the boot watchdog
+
+A failed modem start can hang the bus, and then only the watchdog gets the
+device back. Let a driver whose node names the watchdog ask whether it runs,
+and whether it resets the device directly after the full 31 s. Both only
+read: they never arm or change it.
+
+[gemini-pda-linux: the two checks only, without the source's other
+changes to this driver.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ drivers/watchdog/mtk_wdt.c   | 71 ++++++++++++++++++++++++++++++++++++
+ include/linux/mediatek-wdt.h | 24 ++++++++++++
+ 2 files changed, 95 insertions(+)
+ create mode 100644 include/linux/mediatek-wdt.h
+
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index dfad63be9..52a17a7bc 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -28,8 +28,10 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
++#include <linux/mediatek-wdt.h>
+ #include <linux/mtk_wdt.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset-controller.h>
+ #include <linux/types.h>
+@@ -127,6 +129,75 @@ struct mtk_wdt_data {
+ 	unsigned int restart_priority;
+ };
+ 
++static int mtk_wdt_require_boot_state(struct device *consumer, bool recovery)
++{
++	struct platform_device *pdev;
++	struct mtk_wdt_dev *mtk_wdt;
++	struct device_node *np;
++	int ret = 0;
++
++	if (!consumer || !consumer->of_node)
++		return -EINVAL;
++
++	np = of_parse_phandle(consumer->of_node, "mediatek,boot-watchdog", 0);
++	if (!np)
++		return -EINVAL;
++	if (!of_device_is_compatible(np, "mediatek,mt6797-wdt")) {
++		ret = -EINVAL;
++		goto out_put_node;
++	}
++
++	pdev = of_find_device_by_node(np);
++	if (!pdev) {
++		ret = -EPROBE_DEFER;
++		goto out_put_node;
++	}
++	device_lock(&pdev->dev);
++	if (!device_is_bound(&pdev->dev)) {
++		ret = -EPROBE_DEFER;
++		goto out_unlock_device;
++	}
++
++	mtk_wdt = platform_get_drvdata(pdev);
++	if (!mtk_wdt) {
++		ret = -EPROBE_DEFER;
++		goto out_unlock_device;
++	}
++	if (!watchdog_hw_running(&mtk_wdt->wdt_dev))
++		ret = -EACCES;
++	if (!ret && recovery) {
++		u32 mode = readl(mtk_wdt->wdt_base + WDT_MODE);
++		u32 length = readl(mtk_wdt->wdt_base + WDT_LENGTH);
++		u32 mask = WDT_MODE_EN | WDT_MODE_AUTO_START |
++			   WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN;
++
++		/* Readback-only equivalent of the reviewed MD1 boot guard. */
++		if ((mode & mask) != (WDT_MODE_EN | WDT_MODE_AUTO_START) ||
++		    READ_ONCE(mtk_wdt->wdt_dev.timeout) != WDT_MAX_TIMEOUT ||
++		    (length & GENMASK(15, 5)) !=
++		    WDT_LENGTH_TIMEOUT(WDT_MAX_TIMEOUT << 6))
++			ret = -EUCLEAN;
++	}
++
++out_unlock_device:
++	device_unlock(&pdev->dev);
++	put_device(&pdev->dev);
++out_put_node:
++	of_node_put(np);
++	return ret;
++}
++int mtk_wdt_require_boot_running(struct device *consumer)
++{
++	return mtk_wdt_require_boot_state(consumer, false);
++}
++EXPORT_SYMBOL_GPL(mtk_wdt_require_boot_running);
++
++int mtk_wdt_require_boot_recovery(struct device *consumer)
++{
++	return mtk_wdt_require_boot_state(consumer, true);
++}
++EXPORT_SYMBOL_GPL(mtk_wdt_require_boot_recovery);
++
+ static const struct mtk_wdt_data mt2712_data = {
+ 	.toprgu_sw_rst_num = MT2712_TOPRGU_SW_RST_NUM,
+ };
+diff --git a/include/linux/mediatek-wdt.h b/include/linux/mediatek-wdt.h
+new file mode 100644
+index 000000000..a5b25b49c
+--- /dev/null
++++ b/include/linux/mediatek-wdt.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MEDIATEK_WDT_H
++#define _LINUX_MEDIATEK_WDT_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++
++struct device;
++
++#if IS_REACHABLE(CONFIG_MEDIATEK_WATCHDOG)
++int mtk_wdt_require_boot_running(struct device *consumer);
++int mtk_wdt_require_boot_recovery(struct device *consumer);
++#else
++static inline int mtk_wdt_require_boot_running(struct device *consumer)
++{
++	return -EOPNOTSUPP;
++}
++static inline int mtk_wdt_require_boot_recovery(struct device *consumer)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif /* _LINUX_MEDIATEK_WDT_H */
+-- 
+2.43.0
+

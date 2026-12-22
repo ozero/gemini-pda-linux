@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: georgewhewell <georgerw@gmail.com>
+Date: Tue, 13 Oct 2026 05:27:48 +0000
+Subject: [PATCH] dt-bindings: reset: mediatek: add the MT6797 CLDMA resets
+
+The modem's CLDMA engine has two infracfg resets, one for its powered-down
+part and one for its always-on part. Its driver needs both to give the
+modem a clean engine at the start.
+
+[gemini-pda-linux: the two IDs only.]
+
+Link: https://github.com/georgewhewell/linux-gemini/commit/b439364f5a65
+---
+ include/dt-bindings/reset/mt6797-resets.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/include/dt-bindings/reset/mt6797-resets.h b/include/dt-bindings/reset/mt6797-resets.h
+index 0bab3a877..58e4f9c9e 100644
+--- a/include/dt-bindings/reset/mt6797-resets.h
++++ b/include/dt-bindings/reset/mt6797-resets.h
+@@ -5,6 +5,8 @@
+ /* Source-proven infracfg reset inputs. */
+ #define MT6797_INFRA_THERM_CTRL_RST	0
+ #define MT6797_INFRA_PMIC_WRAP_RST	1
++#define MT6797_INFRA_CLDMA_RST		2
++#define MT6797_INFRA_CLDMA_AO_RST	3
+ 
+ /* TOPRGU resets: WDT_SWSYSRST */
+ #define MT6797_TOPRGU_INFRA_SW_RST		0
+-- 
+2.43.0
+
