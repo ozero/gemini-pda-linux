@@ -1,5 +1,4 @@
 # The release kernel plus the MT6797 modem driver, for bring-up. Listed last.
-#
 # The modem stays off until userspace registers its calibration files through
 # /dev/mt6797-md1-fs-provider. While it is on, mt6797-spm-sleep refuses SODI.
 CONFIG_LOCALVERSION="-gemini-a53-modem"
