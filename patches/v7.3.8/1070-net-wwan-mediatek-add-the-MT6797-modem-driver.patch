@@ -1169,7 +1169,7 @@ new file mode 100644
 index 000000000..0325274a4
 --- /dev/null
 +++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
-@@ -0,0 +1,2656 @@
+@@ -0,0 +1,2663 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* MediaTek MT6797 MD1 CCCI transport over the on-SoC CLDMA engine. */
 +
@@ -2916,7 +2916,14 @@ index 000000000..0325274a4
 +			q, skb->data, skb->len, -EOPNOTSUPP);
 +		goto drop;
 +	}
-+	if (frame.data1 != skb->len || skb->len <= MTK_CCCI_HEADER_SIZE)
++	if (skb->len <= MTK_CCCI_HEADER_SIZE)
++		goto drop;
++	/* Vendor ccci_header does not treat data[1] as an RX length. AT replies
++	 * from this firmware match skb->len, while CCMNI RX frames carry the IP
++	 * payload length (skb->len - header) in data[1]. Keep only the AT length
++	 * check here and use the DMA frame length for network delivery.
++	 */
++	if (frame.channel == MTK_CCCI_UART2_RX && frame.data1 != skb->len)
 +		goto drop;
 +	if (frame.channel == MTK_CCCI_UART2_RX) {
 +		skb_pull(skb, MTK_CCCI_HEADER_SIZE);
