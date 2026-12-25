@@ -1,0 +1,28 @@
+# MT6797 MD1 modem support for the release kernel (Gemini 4G / X25).
+# The modem stays off until userspace registers this unit's own calibration
+# files through /dev/mt6797-md1-fs-provider. Wi-Fi-only units never register
+# calibration, so the driver remains inert and the release boot path is
+# unchanged. Firmware and calibration are never part of this repository.
+# Off in the usbdiag fragment.
+CONFIG_WWAN=y
+# Dual-stack data: IPv6 core only, no tunnel modules. The base usbdiag
+# fragment leaves IPv6 off for its minimal IPv4 link.
+CONFIG_IPV6=y
+# CONFIG_IPV6_SIT is not set
+# Defaults of WWAN for PCIe modems, which the Gemini can't have.
+# CONFIG_MHI_WWAN_CTRL is not set
+# CONFIG_MHI_WWAN_MBIM is not set
+# Built in: the start code and the driver can't be modules yet.
+CONFIG_MTK_MT6797_MD1_FIRMWARE_PREFLIGHT=y
+CONFIG_MTK_MT6797_MD1_MPU_REMAP_PLAN=y
+CONFIG_MTK_MT6797_MD1_LK_HANDOFF=y
+CONFIG_MTK_MT6797_MD1_LK_HANDOFF_PROBE=y
+CONFIG_MTK_MT6797_MD1_BOOT_STATUS_OBSERVE=y
+CONFIG_MTK_MT6797_MD1_PRERELEASE=y
+CONFIG_MTK_MT6797_MD1_COLD_OWNER=y
+CONFIG_MTK_MT6797_MD1_FS_PROVIDER=y
+CONFIG_MTK_MT6797_CCCI=y
+# The modem firmware's own radio set: GSM, TD-SCDMA, WCDMA, LTE and CDMA2000. It
+# includes CDMA, which has no driver here; the release cmdline asks for the
+# non-CDMA policy (10). Used only if the bootloader gives no policy.
+CONFIG_MTK_MT6797_MD1_SUPPORT=12

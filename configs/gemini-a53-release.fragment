@@ -14,7 +14,10 @@ CONFIG_LOCALVERSION="-gemini-a53-release"
 # - clk_ignore_unused: simplefb, the display PWM, Wi-Fi and the GPU still rely on
 #   inherited clocks, with no claim yet that lets it go (roadmap, display adoption).
 # - console=tty1 last, so that systemd's status and its emergency shell are on the panel.
-CONFIG_CMDLINE="console=ttyS0,921600n8 console=tty1 maxcpus=8 nokaslr loglevel=4 log_buf_len=8M rdinit=/init panic=10 pstore.kmsg_bytes=2048 g_ether.dev_addr=42:00:15:19:82:01 g_ether.host_addr=42:00:15:19:82:00 g_ether.iManufacturer=gemini-pda-mainline g_ether.iProduct=Gemini-PDA g_ether.iSerialNumber=GEMINI clk_ignore_unused fbcon=rotate:3 consoleblank=0 fbcon=font:TER16x32"
+# - mtk_mt6797_ccci.requested_radio_policy=10: the non-CDMA radio set the
+#   Gemini 4G modem was brought up with. It is built into the cmdline because
+#   CONFIG_CMDLINE_FORCE=y ignores the bootloader's command line.
+CONFIG_CMDLINE="console=ttyS0,921600n8 console=tty1 maxcpus=8 nokaslr loglevel=4 log_buf_len=8M rdinit=/init panic=10 pstore.kmsg_bytes=2048 g_ether.dev_addr=42:00:15:19:82:01 g_ether.host_addr=42:00:15:19:82:00 g_ether.iManufacturer=gemini-pda-mainline g_ether.iProduct=Gemini-PDA g_ether.iSerialNumber=GEMINI clk_ignore_unused fbcon=rotate:3 consoleblank=0 fbcon=font:TER16x32 mtk_mt6797_ccci.requested_radio_policy=10"
 # Breaks the GPU test's COOL mode and the emulated 50/47 C charge-guard tests; run
 # those on the station profile. Any root process could otherwise feed the guard or
 # mask the SoC trips. The real trips and the guard don't depend on it.

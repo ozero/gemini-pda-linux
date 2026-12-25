@@ -194,7 +194,7 @@
       },
       "mt6797-a53-release": {
         "base": "defconfig",
-        "patch_series": "patches/series-a53-station",
+        "patch_series": "patches/series-a53-release",
         "fragments": [
           "configs/gemini-handoff.fragment",
           "configs/gemini-usbdiag.fragment",
@@ -230,6 +230,7 @@
           "configs/gemini-a53-station-cpufreq.fragment",
           "configs/gemini-a53-station-dvfs.fragment",
           "configs/gemini-a53-station-spm-sleep.fragment",
+          "configs/gemini-a53-release-modem.fragment",
           "configs/gemini-a53-release.fragment"
         ]
       },

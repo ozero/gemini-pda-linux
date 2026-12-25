@@ -19,7 +19,7 @@ system. What works and what doesn't, the device facts and the safety rules are i
 
 | Path | What it is |
 | --- | --- |
-| [patches/](patches) | The patches. `series` is their order; `series-a53-station` is the set that the released kernel uses |
+| [patches/](patches) | The patches. `series` is their order; `series-a53-station` is the station/release base and `series-a53-release` adds the MT6797 modem set for the release kernel |
 | [configs/](configs) | Kernel settings, as fragments |
 | [kernel/manifest.json](kernel/manifest.json) | The pinned Linux version, and the profiles: which patches and fragments make which kernel |
 | [scripts/](scripts) | The build and its checks |
@@ -27,10 +27,12 @@ system. What works and what doesn't, the device facts and the safety rules are i
 Most profiles belong to finished experiments. The current ones are `mt6797-a53-release`, the released
 kernel, and `mt6797-a53-station-dvfs`, the same with debugging on.
 
-`mt6797-a53-modem` is an **experimental bring-up profile for the Gemini 4G (X25) modem only**. It is not
-included in the release image, has no ModemManager integration and needs each unit's own private
-calibration files plus manual setup. Deep suspend with the modem powered is not supported in-tree. See
-[the modem bring-up notes](docs/MODEM_BRINGUP.md) before building or flashing it.
+`mt6797-a53-release` now carries the MT6797 MD1 modem support for the Gemini 4G (X25); the modem stays
+off until PDALinux registers the unit's own calibration through `/dev/mt6797-md1-fs-provider`, so
+Wi-Fi-only units run the same image unchanged. `mt6797-a53-modem` remains as the equivalent bring-up
+profile. End-user setup is `gemini modem connect` in PDALinux; deep suspend with the modem powered is
+still not supported in-tree (modem-active suspend uses s2idle), and end-user fresh-install validation is
+in progress. See [the modem notes](docs/MODEM_BRINGUP.md).
 
 ## Build it
 

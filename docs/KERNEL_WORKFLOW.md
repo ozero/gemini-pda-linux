@@ -14,10 +14,12 @@ On an arm64 or x86-64 Linux machine:
 KERNEL_PROFILE=mt6797-a53-release BUILD_MODULES=1 ./scripts/kernel build
 ```
 
-An x86-64 one needs the `aarch64-linux-gnu-` cross-toolchain. The
-`mt6797-a53-modem` profile is an experimental bring-up target for the Gemini 4G
-modem only; read [the modem bring-up notes](MODEM_BRINGUP.md) before building
-or flashing it. The project's own builds run on an x86-64
+An x86-64 one needs the `aarch64-linux-gnu-` cross-toolchain. The release
+profile includes the MT6797 modem driver for the Gemini 4G (X25) with
+`mtk_mt6797_ccci.requested_radio_policy=10` in its built-in command line;
+`mt6797-a53-modem` remains as the matching bring-up profile. Read
+[the modem notes](MODEM_BRINGUP.md) for the calibration and connection flow.
+The project's own builds run on an x86-64
 server over SSH, from a clean, pushed commit:
 
 ```sh

@@ -1,11 +1,12 @@
-# EXPERIMENTAL BRING-UP ONLY: not part of the release or station kernels.
-# The release kernel plus the MT6797 modem driver. The modem stays off until
-# userspace registers this unit's own calibration files through
-# /dev/mt6797-md1-fs-provider (firmware/calibration are not included in this
-# repository). No ModemManager/NetworkManager integration is included yet.
-# Deep suspend with the modem powered is not supported in-tree: mt6797-spm-sleep
-# refuses MD1 powered, and patch 1077 only prepares resume for an out-of-tree
-# test module and private vendor firmware. See docs/MODEM_BRINGUP.md.
+# Bring-up profile matching the release kernel's MT6797 modem support.
+# The release profile gets the same options through
+# configs/gemini-a53-release-modem.fragment and keeps its own LOCALVERSION.
+# The modem stays off until userspace registers this unit's own calibration
+# files through /dev/mt6797-md1-fs-provider (firmware/calibration are not
+# included in this repository). Deep suspend with the modem powered is not
+# supported in-tree: mt6797-spm-sleep refuses MD1 powered, and patch 1077 only
+# prepares resume for an out-of-tree test module and private vendor firmware.
+# See docs/MODEM_BRINGUP.md.
 CONFIG_LOCALVERSION="-gemini-a53-modem"
 # Off in the usbdiag fragment.
 CONFIG_WWAN=y
