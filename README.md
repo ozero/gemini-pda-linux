@@ -27,6 +27,11 @@ system. What works and what doesn't, the device facts and the safety rules are i
 Most profiles belong to finished experiments. The current ones are `mt6797-a53-release`, the released
 kernel, and `mt6797-a53-station-dvfs`, the same with debugging on.
 
+`mt6797-a53-modem` is an **experimental bring-up profile for the Gemini 4G (X25) modem only**. It is not
+included in the release image, has no ModemManager integration and needs each unit's own private
+calibration files plus manual setup. Deep suspend with the modem powered is not supported in-tree. See
+[the modem bring-up notes](docs/MODEM_BRINGUP.md) before building or flashing it.
+
 ## Build it
 
 On an arm64 or x86-64 Linux machine, the latter with the `aarch64-linux-gnu-` toolchain:

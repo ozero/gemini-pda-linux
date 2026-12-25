@@ -1,6 +1,8 @@
 # MT6797 modem: patch split
 
-Status: approved and patches created, 2026-12-22. Nothing here has run on a Gemini yet.
+Status: approved and patches created, 2026-12-22. Hardware-validated as an experimental bring-up
+profile on one Gemini 4G (X25) on 2026-12-25; not release-ready and not enabled in the release
+image. See the update at the end and [docs/MODEM_BRINGUP.md](../../MODEM_BRINGUP.md).
 
 ## Why
 
@@ -16,6 +18,8 @@ network registration comes after, on hardware.
 - The modem stays off until someone starts it from userspace.
 
 Not goals: voice, SMS, the CDMA modem (MD3), suspend with the modem on, and submission to Linux.
+(2026-12-25 update: patches 1073 and 1077 add data wake and deep-resume preparation, but deep suspend
+with the modem powered is still not supported in-tree; see [docs/MODEM_BRINGUP.md](../../MODEM_BRINGUP.md).)
 
 ## Source
 
@@ -133,3 +137,26 @@ This needs its own runbook, and approval before anything is flashed. The order:
 
 Calibration files, identifiers and modem firmware never go into this repository. The script that starts the
 modem, `md1-fs-register.py`, is userspace, so its place is gemini-pda-arch.
+
+## Update, 2026-12-25
+
+Hardware bring-up on one Gemini 4G (X25) succeeded with Rakuten Mobile and IIJmio SIMs when the
+modem was configured manually from a root shell. Patches 1073–1077 were added for data wake,
+closed-port URC caching, the left-port UART debug mux, mtu3 link suspend, and deep-resume CLDMA
+ring preservation.
+
+Limits that remain:
+
+- The calibration loader must place the **contents** of `md/` at each drive root (`Z:/NVRAM/...`),
+  not under an extra `md/` directory; the `gemini-pda-arch` loader was corrected accordingly.
+- Userspace connection setup is still manual: the driver exposes `/dev/wwan0at0` and raw-IP links,
+  but no ModemManager/NetworkManager integration for the vendor-specific `AT+EGTYPE=4`/`AT+CGAUTH`
+  sequence is in the repository.
+- Deep suspend with the modem powered is **not supported in-tree**. `mt6797-spm-sleep` refuses when
+  MD1 is powered; the patch 1077 verification used an out-of-tree `allow_modem_suspend` test module
+  and private vendor `pcm_suspend.bin`, neither of which is redistributed here.
+- `mt6797_uart_mux=1` is a debug-only option that takes the left USB-C port away from USB gadget
+  mode; normal images should not enable it by default.
+- The profile remains experimental/bring-up only: no eSIM, no voice/SMS, no battery charge guard in
+  the test DTB, one cold modem start per boot (failure latches until reboot), and no automatic
+  recovery after a modem WDT/terminal failure. See [docs/MODEM_BRINGUP.md](../../MODEM_BRINGUP.md).
