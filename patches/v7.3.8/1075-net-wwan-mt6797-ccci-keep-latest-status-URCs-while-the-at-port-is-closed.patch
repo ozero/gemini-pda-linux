@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@localhost>
+Date: Wed, 23 Dec 2026 20:10:00 +0900
+Subject: [PATCH] net: wwan: mt6797-ccci: cache status URCs while AT port is closed
+
+While no process has the AT port open, the driver queued every modem RX
+frame in a bounded FIFO.  Repetitive signal/cell status URCs filled it
+and newer lines, including registration-loss events, were dropped.
+
+Reassemble the closed-port AT byte stream into lines.  Keep the newest
+line for each status URC type (+CSQ, +CESQ, +CREG/+CGREG/+CEREG when
+registered, +CEN1, +CEN2) and leave all other lines, including
+unregistered CREG/CGREG/CEREG states and event URCs, in the existing
+bounded event queue in arrival order.  Deliver queued events, any partial
+line and the cached status lines when the port is opened.  Port-open
+traffic is passed through unchanged; close/terminal teardown clears the
+partial line and cache with the existing queue.
+---
+ drivers/net/wwan/mediatek/mtk_mt6797_ccci.c | 215 ++++++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 203 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+--- a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
++++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+@@ -51,6 +51,9 @@
+  * per retained frame; charge actual truesize, independently of payload bytes.
+  */
+ #define MT6797_CCCI_AT_RX_MEMORY		(MT6797_CCCI_AT_RX_FRAMES * 8192U)
++/* Closed-port status URCs keep only the newest line per type. */
++#define MT6797_CCCI_AT_STATUS_LINE_MAX	256U
++#define MT6797_CCCI_AT_STATUS_SLOTS	7U
+ #define MT6797_CCCI_NAPI_WEIGHT		64
+ #define MT6797_CCCI_CHANNEL_COUNT	256U
+ #define MT6797_CCCI_HANDSHAKE_TIMEOUT	(30 * HZ)
+@@ -198,6 +201,9 @@
+ 	struct sk_buff_head at_rx_queue;
+ 	unsigned int at_rx_bytes;
+ 	unsigned int at_rx_memory;
++	u8 at_line[MT6797_CCCI_AT_RX_PAYLOAD]; /* at_rx_queue.lock; partial line */
++	unsigned int at_line_len; /* at_rx_queue.lock */
++	struct sk_buff *at_status[MT6797_CCCI_AT_STATUS_SLOTS]; /* lock */
+ 	bool at_rx_stopped; /* at_rx_queue.lock; permanent terminal/remove gate */
+ 	struct mt6797_ccci_link __rcu *link[MTK_CCCI_MAX_NET_LINKS];
+ 	u8 *runtime;
+@@ -281,6 +287,160 @@
+ 	netif_napi_del(data);
+ }
+ 
++enum mt6797_ccci_at_status_slot {
++	MT6797_CCCI_AT_STATUS_CSQ,
++	MT6797_CCCI_AT_STATUS_CESQ,
++	MT6797_CCCI_AT_STATUS_CREG,
++	MT6797_CCCI_AT_STATUS_CGREG,
++	MT6797_CCCI_AT_STATUS_CEREG,
++	MT6797_CCCI_AT_STATUS_CEN1,
++	MT6797_CCCI_AT_STATUS_CEN2,
++};
++
++static const char * const mt6797_ccci_at_status_prefixes[MT6797_CCCI_AT_STATUS_SLOTS] = {
++	[MT6797_CCCI_AT_STATUS_CSQ] = "+CSQ:",
++	[MT6797_CCCI_AT_STATUS_CESQ] = "+CESQ:",
++	[MT6797_CCCI_AT_STATUS_CREG] = "+CREG:",
++	[MT6797_CCCI_AT_STATUS_CGREG] = "+CGREG:",
++	[MT6797_CCCI_AT_STATUS_CEREG] = "+CEREG:",
++	[MT6797_CCCI_AT_STATUS_CEN1] = "+CEN1:",
++	[MT6797_CCCI_AT_STATUS_CEN2] = "+CEN2:",
++};
++
++static unsigned int mt6797_ccci_at_parse_uint(const u8 **cursor,
++					       const u8 *end, bool *found)
++{
++	const u8 *p = *cursor;
++	unsigned int value = 0;
++
++	while (p < end && (*p == ' ' || *p == '\t'))
++		p++;
++	*found = false;
++	while (p < end && *p >= '0' && *p <= '9') {
++		value = value * 10U + (*p - '0');
++		*found = true;
++		p++;
++	}
++	*cursor = p;
++	return value;
++}
++
++static int mt6797_ccci_at_reg_stat(const u8 *line, size_t len)
++{
++	const u8 *end = line + len;
++	const u8 *p = memchr(line, ':', len);
++	bool found1, found2;
++	unsigned int first, second;
++
++	if (!p)
++		return -1;
++	p++;
++	first = mt6797_ccci_at_parse_uint(&p, end, &found1);
++	if (!found1)
++		return -1;
++	while (p < end && (*p == ' ' || *p == '\t'))
++		p++;
++	if (p < end && *p == ',') {
++		p++;
++		second = mt6797_ccci_at_parse_uint(&p, end, &found2);
++		if (found2 && first >= 1 && first <= 3 && second <= 5)
++			return (int)second;
++	}
++	return (int)first;
++}
++
++static int mt6797_ccci_at_status_slot(const u8 *line, size_t len)
++{
++	unsigned int i;
++
++	if (!len || len > MT6797_CCCI_AT_STATUS_LINE_MAX)
++		return -1;
++	for (i = 0; i < MT6797_CCCI_AT_STATUS_SLOTS; i++) {
++		const char *prefix = mt6797_ccci_at_status_prefixes[i];
++		size_t prefix_len = strlen(prefix);
++
++		if (len < prefix_len || memcmp(line, prefix, prefix_len))
++			continue;
++		if (i == MT6797_CCCI_AT_STATUS_CREG ||
++		    i == MT6797_CCCI_AT_STATUS_CGREG ||
++		    i == MT6797_CCCI_AT_STATUS_CEREG) {
++			int stat = mt6797_ccci_at_reg_stat(line, len);
++
++			if (stat != 1 && stat != 5)
++				return -1;
++		}
++		return (int)i;
++	}
++	return -1;
++}
++
++static bool mt6797_ccci_at_enqueue_closed_line(struct mt6797_ccci *ccci,
++					       const u8 *line, size_t len)
++{
++	struct sk_buff *skb;
++
++	if (!len || len > MT6797_CCCI_AT_RX_PAYLOAD)
++		return false;
++	if (ccci->at_rx_queue.qlen >= MT6797_CCCI_AT_RX_FRAMES ||
++	    len > MT6797_CCCI_AT_RX_BYTES - ccci->at_rx_bytes)
++		return false;
++	skb = alloc_skb(len, GFP_ATOMIC);
++	if (!skb)
++		return false;
++	if (skb->truesize > MT6797_CCCI_AT_RX_MEMORY - ccci->at_rx_memory) {
++		kfree_skb(skb);
++		return false;
++	}
++	memcpy(skb_put(skb, len), line, len);
++	ccci->at_rx_bytes += len;
++	ccci->at_rx_memory += skb->truesize;
++	__skb_queue_tail(&ccci->at_rx_queue, skb);
++	return true;
++}
++
++static void mt6797_ccci_at_process_closed_line(struct mt6797_ccci *ccci,
++					       const u8 *line, size_t len)
++{
++	int slot = mt6797_ccci_at_status_slot(line, len);
++
++	if (slot >= 0) {
++		struct sk_buff *skb = alloc_skb(len, GFP_ATOMIC);
++
++		if (skb) {
++			memcpy(skb_put(skb, len), line, len);
++			if (ccci->at_status[slot])
++				kfree_skb(ccci->at_status[slot]);
++			ccci->at_status[slot] = skb;
++			return;
++		}
++	}
++	if (!mt6797_ccci_at_enqueue_closed_line(ccci, line, len))
++		mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_CLOSED_DROP);
++}
++
++static void mt6797_ccci_at_rx_closed(struct mt6797_ccci *ccci,
++				     const struct sk_buff *skb)
++{
++	const u8 *bytes = skb->data;
++	size_t i;
++
++	for (i = 0; i < skb->len; i++) {
++		if (ccci->at_line_len >= sizeof(ccci->at_line)) {
++			if (!mt6797_ccci_at_enqueue_closed_line(ccci, ccci->at_line,
++							       ccci->at_line_len))
++				mt6797_ccci_diag_at(&ccci->diag,
++						    MT6797_CCCI_AT_RX_CLOSED_DROP);
++			ccci->at_line_len = 0;
++		}
++		ccci->at_line[ccci->at_line_len++] = bytes[i];
++		if (bytes[i] == '\n') {
++			mt6797_ccci_at_process_closed_line(ccci, ccci->at_line,
++							   ccci->at_line_len);
++			ccci->at_line_len = 0;
++		}
++	}
++}
++
+ /* No command generation or payload copy: retain already-unmapped UART2 SKBs.
+  * The lock stays held through WWAN delivery; its last-close callback precedes
+  * the core RX purge. Delivering after unlock could race that purge/reopen.
+@@ -289,6 +449,7 @@
+ {
+ 	unsigned long flags;
+ 	struct sk_buff *skb;
++	unsigned int i;
+ 
+ 	spin_lock_irqsave(&ccci->at_rx_queue.lock, flags);
+ 	if (terminal)
+@@ -298,6 +459,16 @@
+ 		mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_CLOSED_DROP);
+ 		kfree_skb(skb);
+ 	}
++	for (i = 0; i < MT6797_CCCI_AT_STATUS_SLOTS; i++) {
++		skb = ccci->at_status[i];
++		ccci->at_status[i] = NULL;
++		if (skb) {
++			mt6797_ccci_diag_at(&ccci->diag,
++					    MT6797_CCCI_AT_RX_CLOSED_DROP);
++			kfree_skb(skb);
++		}
++	}
++	ccci->at_line_len = 0;
+ 	ccci->at_rx_bytes = 0;
+ 	ccci->at_rx_memory = 0;
+ 	spin_unlock_irqrestore(&ccci->at_rx_queue.lock, flags);
+@@ -872,6 +1043,7 @@
+ 	struct mt6797_ccci *ccci = wwan_port_get_drvdata(port);
+ 	struct sk_buff *skb;
+ 	unsigned long flags;
++	unsigned int i;
+ 
+ 	spin_lock_irqsave(&ccci->at_rx_queue.lock, flags);
+ 	if (ccci->at_rx_stopped || atomic_read(&ccci->failed) ||
+@@ -887,6 +1059,28 @@
+ 		mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_DELIVERED);
+ 		wwan_port_rx(port, skb);
+ 	}
++	if (ccci->at_line_len) {
++		skb = alloc_skb(ccci->at_line_len, GFP_ATOMIC);
++		if (skb) {
++			memcpy(skb_put(skb, ccci->at_line_len), ccci->at_line,
++			       ccci->at_line_len);
++			mt6797_ccci_diag_at(&ccci->diag,
++					    MT6797_CCCI_AT_RX_DELIVERED);
++			wwan_port_rx(port, skb);
++		} else {
++			mt6797_ccci_diag_at(&ccci->diag,
++					    MT6797_CCCI_AT_RX_CLOSED_DROP);
++		}
++		ccci->at_line_len = 0;
++	}
++	for (i = 0; i < MT6797_CCCI_AT_STATUS_SLOTS; i++) {
++		skb = ccci->at_status[i];
++		if (!skb)
++			continue;
++		ccci->at_status[i] = NULL;
++		mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_DELIVERED);
++		wwan_port_rx(port, skb);
++	}
+ 	if (atomic_read(&ccci->ready))
+ 		wwan_port_txon(port);
+ 	else
+@@ -916,19 +1110,17 @@
+ 	if (atomic_read(&ccci->at_open)) {
+ 		mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_DELIVERED);
+ 		wwan_port_rx(ccci->at_port, skb);
+-	} else {
+-		if (!skb->len || skb->len > MT6797_CCCI_AT_RX_PAYLOAD ||
+-		    ccci->at_rx_queue.qlen >= MT6797_CCCI_AT_RX_FRAMES ||
+-		    skb->len > MT6797_CCCI_AT_RX_BYTES - ccci->at_rx_bytes ||
+-		    skb->truesize > MT6797_CCCI_AT_RX_MEMORY - ccci->at_rx_memory) {
+-			mt6797_ccci_diag_at(&ccci->diag, MT6797_CCCI_AT_RX_CLOSED_DROP);
+-			goto drop;
+-		}
+-		ccci->at_rx_bytes += skb->len;
+-		ccci->at_rx_memory += skb->truesize;
+-		__skb_queue_tail(&ccci->at_rx_queue, skb);
++		spin_unlock_irqrestore(&ccci->at_rx_queue.lock, flags);
++		return;
+ 	}
++	/*
++	 * With no reader, split the AT stream into lines so repetitive status
++	 * URCs keep only their newest line.  Other lines stay in the bounded
++	 * event queue in arrival order.
++	 */
++	mt6797_ccci_at_rx_closed(ccci, skb);
+ 	spin_unlock_irqrestore(&ccci->at_rx_queue.lock, flags);
++	kfree_skb(skb);
+ 	return;
+ drop:
+ 	spin_unlock_irqrestore(&ccci->at_rx_queue.lock, flags);
+-- 
+2.43.0

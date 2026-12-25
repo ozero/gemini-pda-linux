@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@localhost>
+Date: Wed, 23 Dec 2026 18:20:00 +0900
+Subject: [PATCH] net: wwan: mt6797-ccci: wake on data and mask URC queues
+
+Make the CCCI device wakeup-capable and add system suspend/resume callbacks.
+During suspend, mask the CLDMA done/error interrupts of the non-network
+queues (speech, AT/control, and IMSC: queues 0, 1, 2, 4, 6) and leave the
+network queues (3 and 5) able to wake the AP.  Arm the CLDMA and modem WDT
+interrupts as wake sources.  NAPI rearm must not clear the PM mask, and
+resume restores the non-owned queue masks and disarms both wake interrupts.
+
+On the Gemini 4G X25 this lets an incoming LTE data packet end s2idle, while
+an AT/URC response queued during suspend waits for resume.  WDT wake remains
+armed for modem faults.
+
+---
+ drivers/net/wwan/mediatek/mtk_mt6797_ccci.c | 108 +++++++++++++++++++++++++++
+ 1 file changed, 108 insertions(+)
+
+--- a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
++++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+@@ -15,6 +15,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/random.h>
+ #include <linux/rcupdate.h>
+ #include <linux/skbuff.h>
+@@ -58,6 +59,17 @@
+ #define MT6797_CCCI_ACTIVE_IRQS \
+ 	(MT6797_MD1_CLDMA_ACTIVE_QUEUES | \
+ 	 (MT6797_MD1_CLDMA_ACTIVE_QUEUES << 16))
++/*
++ * During system suspend only network data queues may wake the AP.  AT/control
++ * queues (queue 1) and speech/IMSC queues stay masked so URCs cannot abort
++ * s2idle; their completions are drained after resume.
++ */
++#define MT6797_CCCI_WAKE_QUEUES		(BIT(3) | BIT(5))
++#define MT6797_CCCI_SUSPEND_DONE_MASK \
++	(MT6797_MD1_CLDMA_ACTIVE_QUEUES & ~MT6797_CCCI_WAKE_QUEUES)
++#define MT6797_CCCI_SUSPEND_MASK \
++	(MT6797_CCCI_SUSPEND_DONE_MASK | \
++	 (MT6797_CCCI_SUSPEND_DONE_MASK << 16))
+ 
+ #define CLDMA_UL_START_ADDR(q)		(0x0004 + 4 * (q))
+ #define CLDMA_UL_START_CMD		0x0054
+@@ -206,6 +218,8 @@
+ 	int ccif_irq;
+ 	int wdt_irq;
+ 	bool started;
++	bool pm_suspended; /* tx_stop_lock; system suspend armed */
++	u32 pm_mask; /* tx_stop_lock; CLDMA done+error queues masked for PM */
+ 	/* 诊断用：MD/L1 复位控制器的 WDT 寄存器 + MD1 启动状态（只读观察） */
+ 	void __iomem *md_rgu;
+ 	void __iomem *l1_rgu;
+@@ -1951,6 +1965,10 @@
+ 		    !atomic_read(&ccci->rx_pending)) {
+ 			tx_rearm = atomic_xchg(&ccci->tx_mask_owned, 0);
+ 			rx_rearm = atomic_xchg(&ccci->rx_mask_owned, 0);
++			if (ccci->pm_suspended) {
++				tx_rearm &= ~ccci->pm_mask;
++				rx_rearm &= ~ccci->pm_mask;
++			}
+ 			writel(tx_rearm, ccci->pdn + CLDMA_L2_TX_MASK_CLEAR);
+ 			writel(rx_rearm, ccci->ao + CLDMA_L2_RX_MASK_CLEAR);
+ 		}
+@@ -2575,6 +2593,9 @@
+ 		return ret;
+ 	}
+ 	platform_set_drvdata(pdev, ccci);
++	ret = device_init_wakeup(&pdev->dev, true);
++	if (ret)
++		dev_warn(&pdev->dev, "device_init_wakeup failed: %d\n", ret);
+ 	schedule_delayed_work(&ccci->handshake_timeout_work,
+ 			      MT6797_CCCI_HANDSHAKE_TIMEOUT);
+ 	dev_info(&pdev->dev,
+@@ -2582,6 +2603,98 @@
+ 	return 0;
+ }
+ 
++static void mt6797_ccci_restore_pm_mask_locked(struct mt6797_ccci *ccci)
++{
++	u32 done = MT6797_CCCI_SUSPEND_DONE_MASK;
++	u32 err = MT6797_CCCI_SUSPEND_DONE_MASK << 16;
++	u32 tx_owned = atomic_read(&ccci->tx_mask_owned) & done;
++	u32 rx_owned = atomic_read(&ccci->rx_mask_owned) & done;
++
++	ccci->pm_suspended = false;
++	ccci->pm_mask = 0;
++	/* Leave queues owned by NAPI masked; completion clears them later. */
++	writel((done & ~tx_owned) | err, ccci->pdn + CLDMA_L2_TX_MASK_CLEAR);
++	writel((done & ~rx_owned) | err, ccci->ao + CLDMA_L2_RX_MASK_CLEAR);
++}
++
++static int mt6797_ccci_suspend(struct device *dev)
++{
++	struct mt6797_ccci *ccci = dev_get_drvdata(dev);
++	unsigned long flags;
++	int ret;
++
++	if (!ccci || !device_may_wakeup(dev) || !ccci->started ||
++	    !atomic_read(&ccci->ready) || atomic_read(&ccci->failed) ||
++	    atomic_read(&ccci->teardown))
++		return 0;
++
++	spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++	if (ccci->pm_suspended) {
++		spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++		return 0;
++	}
++	ccci->pm_mask = MT6797_CCCI_SUSPEND_MASK;
++	ccci->pm_suspended = true;
++	writel(ccci->pm_mask, ccci->pdn + CLDMA_L2_TX_MASK_SET);
++	writel(ccci->pm_mask, ccci->ao + CLDMA_L2_RX_MASK_SET);
++	spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++
++	ret = enable_irq_wake(ccci->cldma_irq);
++	if (ret) {
++		dev_warn(ccci->dev, "CLDMA wake enable failed: %d\n", ret);
++		goto restore;
++	}
++	ret = enable_irq_wake(ccci->wdt_irq);
++	if (ret) {
++		dev_warn(ccci->dev, "WDT wake enable failed: %d\n", ret);
++		disable_irq_wake(ccci->cldma_irq);
++		goto restore;
++	}
++
++	dev_info(ccci->dev,
++		 "PM suspend: mask=%#x (wake queues=%#x), CLDMA/WDT wake armed\n",
++		 ccci->pm_mask, (u32)MT6797_CCCI_WAKE_QUEUES);
++	return 0;
++
++restore:
++	spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++	if (ccci->pm_suspended)
++		mt6797_ccci_restore_pm_mask_locked(ccci);
++	spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++	return ret;
++}
++
++static int mt6797_ccci_resume(struct device *dev)
++{
++	struct mt6797_ccci *ccci = dev_get_drvdata(dev);
++	unsigned long flags;
++	bool active;
++
++	if (!ccci || !device_may_wakeup(dev))
++		return 0;
++
++	spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++	active = ccci->pm_suspended;
++	spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++	if (!active)
++		return 0;
++
++	disable_irq_wake(ccci->wdt_irq);
++	disable_irq_wake(ccci->cldma_irq);
++
++	spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++	if (ccci->pm_suspended)
++		mt6797_ccci_restore_pm_mask_locked(ccci);
++	spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++
++	dev_info(ccci->dev, "PM resume: non-data CLDMA queues unmasked\n");
++	return 0;
++}
++
++static const struct dev_pm_ops mt6797_ccci_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(mt6797_ccci_suspend, mt6797_ccci_resume)
++};
++
+ static void mt6797_ccci_remove(struct platform_device *pdev)
+ {
+ 	struct mt6797_ccci *ccci = platform_get_drvdata(pdev);
+@@ -2685,6 +2798,7 @@
+ 	.shutdown = mt6797_ccci_remove,
+ 	.driver = {
+ 		.name = "mt6797-ccci",
++		.pm = &mt6797_ccci_pm_ops,
+ 		.of_match_table = mt6797_ccci_of_match,
+ 		.suppress_bind_attrs = true,
+ 		.dev_groups = mt6797_ccci_groups,
+-- 
+2.43.0

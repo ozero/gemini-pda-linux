@@ -1069,3 +1069,8 @@ v7.3.8/1069-dt-bindings-net-add-the-MT6797-modem-interface.patch
 v7.3.8/1070-net-wwan-mediatek-add-the-MT6797-modem-driver.patch
 v7.3.8/1071-net-wwan-mt6797-ccci-report-the-modem-watchdog.patch
 v7.3.8/1072-arm64-dts-mediatek-gemini-add-the-modem.patch
+v7.3.8/1073-net-wwan-mt6797-ccci-wake-on-data-and-mask-urc-queues.patch
+v7.3.8/1074-usb-mtu3-disconnect-and-reconnect-an-active-link-on-suspend.patch
+v7.3.8/1075-net-wwan-mt6797-ccci-keep-latest-status-URCs-while-the-at-port-is-closed.patch
+v7.3.8/1076-phy-mediatek-mt6797-tphy-optionally-keep-the-left-port-muxed-to-UART.patch
+v7.3.8/1077-net-wwan-mt6797-ccci-restart-AP-CLDMA-after-system-resume.patch

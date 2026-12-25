@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@localhost>
+Date: Fri, 25 Dec 2026 13:40:00 +0900
+Subject: [PATCH] net: wwan: mt6797-ccci: restore AP CLDMA after system resume
+
+System suspend with SPM deep sleep powers down AP infra, resetting the
+AP-side CLDMA register block.  The current resume callback only clears the
+suspend masks, so after resume transmit is never restarted (no completion
+IRQ) and a later cold-boot probe can also find stale queue state.  Keep
+the previous mask-only path for suspend-to-idle, where AP infra stays on.
+
+The descriptor rings live in DRAM and survive deep suspend.  Rebuild them
+only for a fresh cold start.  On deep resume, reclaim TX descriptors the
+hardware completed before the power cut, keep any pending TX descriptors
+and completed RX descriptors intact, reprogram the CLDMA registers with
+the current ring tail addresses, and drain pending RX through NAPI.  Do
+not wipe completed RX descriptors: that drops the wake packet and
+leaves the CCCI sequence/acknowledgement state inconsistent with MD1.
+
+---
+ drivers/net/wwan/mediatek/mtk_mt6797_ccci.c | 235 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 217 insertions(+), 18 deletions(-)
+
+--- a/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
++++ b/drivers/net/wwan/mediatek/mtk_mt6797_ccci.c
+@@ -26,6 +26,7 @@
+ #include <linux/soc/mediatek/mt6797-md1-lk-handoff.h>
+ #include <linux/soc/mediatek/mt6797-md1-mpu-remap-plan.h>
+ #include <linux/string.h>
++#include <linux/suspend.h>
+ #include <linux/wwan.h>
+ #include <linux/workqueue.h>
+ 
+@@ -2288,15 +2289,74 @@
+ 	return 0;
+ }
+ 
+-static int mt6797_ccci_start(struct mt6797_ccci *ccci)
++/*
++ * Infra power-down in a system suspend resets the AP-side CLDMA register
++ * block and leaves its queues unusable.  Rebuild the descriptor rings and
++ * the in-memory queue ownership for a fresh transport start.
++ */
++static int mt6797_ccci_reset_rings(struct mt6797_ccci *ccci)
+ {
+-	u32 status;
++	const size_t ring_size = MT6797_CCCI_RING_SIZE;
+ 	unsigned int q, i;
+ 	int ret;
+ 
+-	ret = mt6797_ccci_clean_reset_check(ccci);
+-	if (ret)
+-		return ret;
++	for (q = 0; q < MT6797_CCCI_QUEUE_COUNT; q++) {
++		struct mt6797_ccci_queue *queue = &ccci->queue[q];
++		struct mt6797_md1_cldma_tgpd *tx_gpd[MT6797_CCCI_RING_SIZE];
++		struct mt6797_md1_cldma_rgpd *rx_gpd[MT6797_CCCI_RING_SIZE];
++		dma_addr_t tx_dma[MT6797_CCCI_RING_SIZE];
++		dma_addr_t rx_gpd_dma[MT6797_CCCI_RING_SIZE];
++		dma_addr_t rx_dma[MT6797_CCCI_RING_SIZE];
++		u16 rx_size[MT6797_CCCI_RING_SIZE];
++		unsigned long flags;
++
++		spin_lock_irqsave(&queue->tx_lock, flags);
++		for (i = 0; i < ring_size; i++) {
++			struct mt6797_ccci_slot *tx = &queue->tx[i];
++			struct mt6797_ccci_slot *rx = &queue->rx[i];
++
++			if (tx->mapped && tx->skb)
++				dma_unmap_single(ccci->dev, tx->skb_dma,
++						 tx->skb->len, DMA_TO_DEVICE);
++			if (tx->skb)
++				dev_consume_skb_irq(tx->skb);
++			tx->skb = NULL;
++			tx->mapped = false;
++			tx_gpd[i] = tx->gpd;
++			tx_dma[i] = tx->gpd_dma;
++			rx_gpd[i] = rx->gpd;
++			rx_gpd_dma[i] = rx->gpd_dma;
++			rx_dma[i] = rx->skb_dma;
++			rx_size[i] = MT6797_CCCI_RX_SIZE;
++		}
++		queue->tx_head = 0;
++		queue->tx_tail = 0;
++		queue->tx_used = 0;
++		queue->rx_tail = 0;
++		spin_unlock_irqrestore(&queue->tx_lock, flags);
++
++		ret = mt6797_md1_cldma_tx_ring_init(tx_gpd, tx_dma, ring_size);
++		if (ret)
++			return ret;
++		ret = mt6797_md1_cldma_rx_ring_init(rx_gpd, rx_gpd_dma,
++						   rx_dma, rx_size, ring_size);
++		if (ret)
++			return ret;
++		for (i = 0; i < ring_size; i++) {
++			ret = mt6797_md1_cldma_rgpd_publish(rx_gpd[i], rx_dma[i],
++							   MT6797_CCCI_RX_SIZE);
++			if (ret)
++				return ret;
++		}
++	}
++	return 0;
++}
++
++static int mt6797_ccci_cldma_stop_hw(struct mt6797_ccci *ccci)
++{
++	u32 status;
++	int ret;
++
+ 	/* Establish an idle, fully masked AP-side engine before replacing heads. */
+ 	writel(MT6797_CCCI_ACTIVE_IRQS, ccci->pdn + CLDMA_L2_TX_MASK_SET);
+ 	writel(MT6797_CCCI_ACTIVE_IRQS, ccci->ao + CLDMA_L2_RX_MASK_SET);
+@@ -2314,19 +2374,19 @@
+ 		return ret;
+ 	writel(U32_MAX, ccci->pdn + CLDMA_L2_TX_STATUS);
+ 	writel(U32_MAX, ccci->pdn + CLDMA_L2_RX_STATUS);
++	return 0;
++}
++
++static void mt6797_ccci_cldma_program(struct mt6797_ccci *ccci)
++{
++	unsigned int q;
+ 
+ 	for (q = 0; q < MT6797_CCCI_QUEUE_COUNT; q++) {
+-		for (i = 0; i < MT6797_CCCI_RING_SIZE; i++) {
+-			struct mt6797_ccci_slot *rx = &ccci->queue[q].rx[i];
++		struct mt6797_ccci_queue *queue = &ccci->queue[q];
+ 
+-			ret = mt6797_md1_cldma_rgpd_publish(rx->gpd, rx->skb_dma,
+-							    MT6797_CCCI_RX_SIZE);
+-			if (ret)
+-				return ret;
+-		}
+-		writel(lower_32_bits(ccci->queue[q].tx[0].gpd_dma),
++		writel(lower_32_bits(queue->tx[queue->tx_tail].gpd_dma),
+ 		       ccci->pdn + CLDMA_UL_START_ADDR(q));
+-		writel(lower_32_bits(ccci->queue[q].rx[0].gpd_dma),
++		writel(lower_32_bits(queue->rx[queue->rx_tail].gpd_dma),
+ 		       ccci->ao + CLDMA_SO_START_ADDR(q));
+ 	}
+ 	writel(readl(ccci->pdn + CLDMA_UL_CFG) | 0x40,
+@@ -2351,6 +2411,85 @@
+ 	writel(U32_MAX, ccci->pdn + CLDMA_L3_TX_MASK_CLEAR1);
+ 	writel(U32_MAX, ccci->pdn + CLDMA_L3_RX_MASK_CLEAR0);
+ 	writel(U32_MAX, ccci->pdn + CLDMA_L3_RX_MASK_CLEAR1);
++}
++
++/*
++ * Descriptor rings live in DRAM and survive the AP infra power-down.  Reclaim
++ * TX descriptors the hardware completed before the power cut, preserve any
++ * still pending TX and completed RX descriptors, and report which RX queues
++ * need draining.  Wiping the rings here would drop the wake packet and leave
++ * its CCCI sequence/acknowledgement state inconsistent with the modem.
++ */
++static int mt6797_ccci_prepare_resume_rings(struct mt6797_ccci *ccci,
++					     u32 *tx_pending, u32 *rx_done)
++{
++	unsigned int q;
++
++	*tx_pending = 0;
++	*rx_done = 0;
++	for (q = 0; q < MT6797_CCCI_QUEUE_COUNT; q++) {
++		struct mt6797_ccci_queue *queue = &ccci->queue[q];
++		struct mt6797_md1_cldma_rgpd *gpd;
++		unsigned long flags;
++		int ret;
++
++		spin_lock_irqsave(&queue->tx_lock, flags);
++		while (queue->tx_used) {
++			struct mt6797_ccci_slot *slot =
++				&queue->tx[queue->tx_tail];
++			u16 len;
++
++			ret = mt6797_md1_cldma_tgpd_reclaim(slot->gpd, &len);
++			if (ret == -EAGAIN)
++				break;
++			if (ret || !slot->skb || !slot->mapped) {
++				spin_unlock_irqrestore(&queue->tx_lock, flags);
++				return ret ? ret : -EUCLEAN;
++			}
++			dma_unmap_single(ccci->dev, slot->skb_dma,
++					 slot->skb->len, DMA_TO_DEVICE);
++			dev_consume_skb_irq(slot->skb);
++			slot->skb = NULL;
++			slot->mapped = false;
++			queue->tx_tail =
++				(queue->tx_tail + 1) % MT6797_CCCI_RING_SIZE;
++			queue->tx_used--;
++		}
++		if (queue->tx_used)
++			*tx_pending |= BIT(q);
++		spin_unlock_irqrestore(&queue->tx_lock, flags);
++
++		gpd = queue->rx[queue->rx_tail].gpd;
++		if (!(READ_ONCE(gpd->gpd_flags) & MT6797_MD1_CLDMA_GPD_HWO))
++			*rx_done |= BIT(q);
++	}
++	return 0;
++}
++
++static int mt6797_ccci_cldma_start(struct mt6797_ccci *ccci)
++{
++	int ret;
++
++	ret = mt6797_ccci_cldma_stop_hw(ccci);
++	if (ret)
++		return ret;
++	ret = mt6797_ccci_reset_rings(ccci);
++	if (ret)
++		return ret;
++	mt6797_ccci_cldma_program(ccci);
++	return 0;
++}
++
++static int mt6797_ccci_start(struct mt6797_ccci *ccci)
++{
++	int ret;
++
++	ret = mt6797_ccci_clean_reset_check(ccci);
++	if (ret)
++		return ret;
++	ret = mt6797_ccci_cldma_start(ccci);
++	if (ret)
++		return ret;
+ 	ccci->started = true;
+ 	enable_irq(ccci->cldma_irq);
+ 	enable_irq(ccci->wdt_irq);
+@@ -2860,7 +2999,9 @@
+ {
+ 	struct mt6797_ccci *ccci = dev_get_drvdata(dev);
+ 	unsigned long flags;
++	u32 tx_pending, rx_done;
+ 	bool active;
++	int ret;
+ 
+ 	if (!ccci || !device_may_wakeup(dev))
+ 		return 0;
+@@ -2874,12 +3015,70 @@
+ 	disable_irq_wake(ccci->wdt_irq);
+ 	disable_irq_wake(ccci->cldma_irq);
+ 
++	/*
++	 * Suspend-to-idle keeps AP infra powered, so CLDMA state is intact and
++	 * only the queue masks must be restored.  Deep suspend powers AP infra
++	 * down and resets the AP CLDMA register block, so the engine and rings
++	 * have to be restarted before any queued request can complete.
++	 */
++	if (READ_ONCE(pm_suspend_target_state) != PM_SUSPEND_MEM) {
++		spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++		if (ccci->pm_suspended)
++			mt6797_ccci_restore_pm_mask_locked(ccci);
++		spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++		dev_info(ccci->dev,
++			 "PM resume: non-data CLDMA queues unmasked\n");
++		return 0;
++	}
++
++	if (atomic_read(&ccci->failed) || atomic_read(&ccci->teardown) ||
++	    !ccci->started) {
++		spin_lock_irqsave(&ccci->tx_stop_lock, flags);
++		ccci->pm_suspended = false;
++		ccci->pm_mask = 0;
++		spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
++		return 0;
++	}
++
++	disable_irq(ccci->cldma_irq);
++	napi_disable(&ccci->napi);
+ 	spin_lock_irqsave(&ccci->tx_stop_lock, flags);
+-	if (ccci->pm_suspended)
+-		mt6797_ccci_restore_pm_mask_locked(ccci);
++	ccci->pm_suspended = false;
++	ccci->pm_mask = 0;
++	atomic_set(&ccci->tx_pending, 0);
++	atomic_set(&ccci->rx_pending, 0);
++	atomic_set(&ccci->tx_mask_owned, 0);
++	atomic_set(&ccci->rx_mask_owned, 0);
++	ccci->napi_mask_generation++;
+ 	spin_unlock_irqrestore(&ccci->tx_stop_lock, flags);
+ 
+-	dev_info(ccci->dev, "PM resume: non-data CLDMA queues unmasked\n");
++	ret = mt6797_ccci_cldma_stop_hw(ccci);
++	if (!ret)
++		ret = mt6797_ccci_prepare_resume_rings(ccci, &tx_pending,
++						       &rx_done);
++	if (!ret)
++		mt6797_ccci_cldma_program(ccci);
++	if (ret) {
++		dev_err(ccci->dev,
++			"PM resume: AP CLDMA restore failed: %d\n", ret);
++		mt6797_ccci_quiesce(ccci, ret);
++	} else {
++		dev_info(ccci->dev,
++			 "PM resume: AP CLDMA restored (tx_pending=%#x rx_done=%#x)\n",
++			 tx_pending, rx_done);
++		if (rx_done) {
++			writel(rx_done, ccci->ao + CLDMA_L2_RX_MASK_SET);
++			atomic_or(rx_done, &ccci->rx_mask_owned);
++			atomic_or(rx_done, &ccci->rx_pending);
++			/* Acknowledge the RX wake busy state for the pending data. */
++			writel(readl(ccci->pdn + CLDMA_IP_BUSY),
++			       ccci->pdn + CLDMA_IP_BUSY);
++		}
++	}
++	napi_enable(&ccci->napi);
++	enable_irq(ccci->cldma_irq);
++	if (!ret && rx_done)
++		napi_schedule(&ccci->napi);
+ 	return 0;
+ }
+ 

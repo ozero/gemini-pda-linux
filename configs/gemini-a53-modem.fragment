@@ -4,6 +4,10 @@
 CONFIG_LOCALVERSION="-gemini-a53-modem"
 # Off in the usbdiag fragment.
 CONFIG_WWAN=y
+# Dual-stack data: IPv6 core only, no tunnel modules. The base usbdiag
+# fragment leaves IPv6 off for its minimal IPv4 link.
+CONFIG_IPV6=y
+# CONFIG_IPV6_SIT is not set
 # Defaults of WWAN for PCIe modems, which the Gemini can't have.
 # CONFIG_MHI_WWAN_CTRL is not set
 # CONFIG_MHI_WWAN_MBIM is not set

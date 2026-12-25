@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@localhost>
+Date: Wed, 23 Dec 2026 18:40:00 +0900
+Subject: [PATCH] usb: mtu3: disconnect and reconnect an active link on suspend
+
+When the gadget is connected to an active host, ssusb_gadget_suspend()
+soft-disconnects the pullup but leaves softconnect set.  The IP sleep
+check still sees a pulled-up device and waits for IP sleep, which the
+Gemini controller does not report after the pullup is off, so system
+suspend fails with -EBUSY ("ip sleep failed!!!").
+
+Mark the pullup as off for the suspend in this case too, so the IP sleep
+wait is skipped like it already is for a pullup with no host session.
+Reconnect on resume for every connected link, not only a suspended bus:
+report the disconnect, drop the connection's runtime PM reference and
+cycle the pullup so the host enumerates the gadget afresh.
+---
+ drivers/usb/mtu3/mtu3_core.c | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -1067,14 +1067,26 @@
+ 		return -EBUSY;
+ 
+ 	/*
+-	 * Leave a suspended link as it is, or the IP will not sleep: the
+-	 * reconnection waits for resume.
++	 * A powered-down link has to be enumerated afresh after resume.
++	 * A suspended bus stays pulled up so the IP can sleep; an active
++	 * link is soft-disconnected for the suspend instead.
+ 	 */
+-	mtu->reconnect_on_resume = mtu->connected && mtu->bus_suspended;
++	mtu->reconnect_on_resume = mtu->connected;
+ 
+-	/* Perform soft disconnect for system suspend */
+-	if (mtu->softconnect && !PMSG_IS_AUTO(msg) && !mtu->reconnect_on_resume)
++	/*
++	 * Take D+ down for an active link as well: the host keeps using the
++	 * bus otherwise, and the IP does not report sleep once the pullup is
++	 * off. Skip the IP sleep wait in that case, as for no host session.
++	 */
++	if (mtu->softconnect && !PMSG_IS_AUTO(msg) &&
++	    mtu->connected && !mtu->bus_suspended) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&mtu->lock, flags);
+ 		mtu3_dev_on_off(mtu, 0);
++		mtu->pullup_off_in_suspend = 1;
++		spin_unlock_irqrestore(&mtu->lock, flags);
++	}
+ 
+ 	/*
+ 	 * Pulled up with no host session since, as after a pullup with the
+@@ -1106,7 +1118,7 @@
+ 
+ 	mtu3_dev_resume(mtu);
+ 
+-	if (mtu->pullup_off_in_suspend) {
++	if (mtu->pullup_off_in_suspend && !mtu->reconnect_on_resume) {
+ 		unsigned long flags;
+ 
+ 		spin_lock_irqsave(&mtu->lock, flags);
+@@ -1126,6 +1138,7 @@
+ 		unsigned long flags;
+ 
+ 		mtu->reconnect_on_resume = 0;
++		mtu->pullup_off_in_suspend = 0;
+ 		spin_lock_irqsave(&mtu->lock, flags);
+ 		if (mtu->softconnect)
+ 			mtu3_dev_on_off(mtu, 0);
+-- 
+2.43.0

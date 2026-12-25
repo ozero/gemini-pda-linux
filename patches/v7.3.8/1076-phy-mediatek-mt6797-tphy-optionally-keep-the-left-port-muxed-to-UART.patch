@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenCode <opencode@localhost>
+Date: Thu, 24 Dec 2026 01:35:00 +0900
+Subject: [PATCH] phy: mediatek: mt6797-tphy: optionally keep the left port muxed to UART
+
+The Gemini PDA's left USB-C connector shares its USB2 D+/D- pair between
+the MTU3 controller and UART0 through the U2 PHY's usb2uart mux and the
+GPIO MISC register 0x10005600.  LK leaves the mux on UART for its console,
+but the mainline T-PHY U2 init clears FORCE_UART_EN/RG_UART_EN, switching
+the pads to USB and hiding the ttyS0 console once Linux boots.
+
+Add an opt-in built-in parameter, mt6797_uart_mux=1, which applies the
+vendor usb_phy_switch_to_uart sequence after U2 PHY init and power-on:
+set RG_UART_MODE and the UART bias/TX-enable bits, set DM_100K_EN, and
+write 0x80 to 0x10005600.  Only the 0x11290000 T-PHY instance is touched.
+With the parameter off the normal USB path is unchanged; with it on the
+serial console stays usable for bring-up, while USB gadget enumeration is
+intentionally unavailable (D+/D- carry UART).
+---
+ drivers/phy/mediatek/phy-mtk-tphy.c | 52 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletions(-)
+
+
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -74,6 +74,7 @@
+ #define PA6_RG_U2_SQTH		GENMASK(3, 0)
+ 
+ #define U3P_U2PHYACR4		0x020
++#define P2C_RG_USB20_DM_100K_EN		BIT(17)
+ #define P2C_RG_USB20_GPIO_CTL		BIT(9)
+ #define P2C_USB20_GPIO_MODE		BIT(8)
+ #define P2C_U2_GPIO_CTR_MSK	(P2C_RG_USB20_GPIO_CTL | P2C_USB20_GPIO_MODE)
+@@ -90,6 +91,9 @@
+ #define P2C_RG_SIF_U2PLL_FORCE_ON	BIT(24)
+ 
+ #define U3P_U2PHYDTM0		0x068
++#define P2C_RG_UART_MODE		GENMASK(31, 30)
++#define P2C_FORCE_UART_BIAS_EN		BIT(28)
++#define P2C_FORCE_UART_TX_OE		BIT(27)
+ #define P2C_FORCE_UART_EN		BIT(26)
+ #define P2C_FORCE_DATAIN		BIT(23)
+ #define P2C_FORCE_DM_PULLDOWN		BIT(21)
+@@ -110,6 +114,8 @@
+ 		P2C_RG_DPPULLDOWN | P2C_RG_TERMSEL)
+ 
+ #define U3P_U2PHYDTM1		0x06C
++#define P2C_RG_UART_BIAS_EN		BIT(18)
++#define P2C_RG_UART_TX_OE		BIT(17)
+ #define P2C_RG_UART_EN			BIT(16)
+ #define P2C_FORCE_VBUSVALID		BIT(13)
+ #define P2C_FORCE_SESSEND		BIT(12)
+@@ -352,6 +358,7 @@
+ struct mtk_tphy {
+ 	struct device *dev;
+ 	void __iomem *sif_base;	/* only shared sif */
++	void __iomem *uart_mux_reg; /* MT6797 Gemini left-port D+/D- mux */
+ 	const struct mtk_phy_pdata *pdata;
+ 	struct mtk_phy_instance **phys;
+ 	int nphys;
+@@ -359,6 +366,16 @@
+ 	int src_coef; /* coefficient for slew rate calibrate */
+ };
+ 
++/*
++ * Test-only MT6797 Gemini switch: the left USB-C port shares its D+/D- pair
++ * between USB2 and UART0.  mtk-tphy's normal init selects USB (clearing the
++ * UART bits), which hides ttyS0 after LK.  With mt6797_uart_mux=1 keep the
++ * UART route after PHY setup so a serial console stays usable (and USB gadget
++ * stays unconnected until a USB-mode kernel is booted).
++ */
++static bool mt6797_tphy_uart_mux;
++core_param(mt6797_uart_mux, mt6797_tphy_uart_mux, bool, 0444);
++
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 
+ enum u2_phy_params {
+@@ -1388,6 +1405,32 @@
+ 	}
+ }
+ 
++static void mt6797_tphy_switch_to_uart(struct mtk_tphy *tphy,
++				       struct mtk_phy_instance *instance)
++{
++	struct u2phy_banks *u2_banks = &instance->u2_banks;
++	void __iomem *com = u2_banks->com;
++
++	if (!mt6797_tphy_uart_mux || !tphy->uart_mux_reg ||
++	    instance->type != PHY_TYPE_USB2 || instance->index != 0)
++		return;
++
++	/* Vendor mt6797 usb_phy_switch_to_uart() sequence. */
++	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++	mtk_phy_set_bits(com + U3P_U2PHYDTM0,
++			 P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
++	mtk_phy_update_field(com + U3P_U2PHYDTM0, P2C_RG_UART_MODE, 1);
++	mtk_phy_set_bits(com + U3P_U2PHYDTM0,
++			 P2C_FORCE_UART_EN | P2C_FORCE_UART_TX_OE |
++			 P2C_FORCE_UART_BIAS_EN);
++	mtk_phy_set_bits(com + U3P_U2PHYDTM1,
++			 P2C_RG_UART_EN | P2C_RG_UART_TX_OE |
++			 P2C_RG_UART_BIAS_EN);
++	mtk_phy_set_bits(com + U3P_U2PHYACR4, P2C_RG_USB20_DM_100K_EN);
++	writel(0x80, tphy->uart_mux_reg);
++	dev_info(tphy->dev, "U2PHY muxed to UART0\n");
++}
++
+ static int mtk_phy_init(struct phy *phy)
+ {
+ 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
+@@ -1404,6 +1447,7 @@
+ 	case PHY_TYPE_USB2:
+ 		u2_phy_instance_init(tphy, instance);
+ 		u2_phy_props_set(tphy, instance);
++		mt6797_tphy_switch_to_uart(tphy, instance);
+ 		break;
+ 	case PHY_TYPE_USB3:
+ 		u3_phy_instance_init(tphy, instance);
+@@ -1434,6 +1478,7 @@
+ 	if (instance->type == PHY_TYPE_USB2) {
+ 		u2_phy_instance_power_on(tphy, instance);
+ 		hs_slew_rate_calibrate(tphy, instance);
++		mt6797_tphy_switch_to_uart(tphy, instance);
+ 	} else if (instance->type == PHY_TYPE_PCIE) {
+ 		pcie_phy_instance_power_on(tphy, instance);
+ 	}
+@@ -1628,6 +1673,12 @@
+ 			return PTR_ERR(tphy->sif_base);
+ 		}
+ 	}
++	if (mt6797_tphy_uart_mux && sif_res && sif_res->start == 0x11290000) {
++		/* MT6797 Gemini left-port USB/UART pad mux (GPIO MISC). */
++		tphy->uart_mux_reg = devm_ioremap(dev, 0x10005600, 4);
++		if (!tphy->uart_mux_reg)
++			dev_warn(dev, "cannot map the UART mux register\n");
++	}
+ 
+ 	/* Optional properties for slew calibration variation */
+ 	ret = device_property_read_u32(dev, "mediatek,src-ref-clk-mhz", &tphy->src_ref_clk);
+-- 
+2.43.0
