@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ozero <139508+ozero@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:40:00 +0900
+Subject: [PATCH] wifi: mt6797: join access points on radar channels
+
+The driver refused every join on a channel marked radar or no-IR, so
+access points on 5 GHz channels 52 to 144 showed up in scans but could
+not be joined. A station does not need to detect radar itself: these
+channels are only scanned passively, so a join follows an access point
+that was heard there, and that access point watches for radar. Accept
+them, and keep refusing disabled channels and those without 20 MHz.
+
+The firmware keeps the join's channel, so the driver can't follow an
+access point that moves away after detecting radar. Refuse the switch:
+mac80211 then disconnects at once, without sending a deauthentication
+frame when the announcement forbids transmitting, and the supplicant
+joins again after a scan.
+
+Tested on a Gemini PDA with an access point on channel 100: association,
+WPA2 and data. A channel switch was not seen on the air.
+
+Signed-off-by: ozero <139508+ozero@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -1329,7 +1329,11 @@
+ }
+ 
+ /* Called with the mutex held: the join channel from mac80211's current
+- * configuration, valid only when that configuration was accepted.
++ * configuration, valid only when that configuration was accepted. A radar or
++ * no-IR channel is valid too: such a channel is only scanned passively, so a
++ * join there follows an access point that was heard on it, and that access
++ * point does the radar detection for its stations. See
++ * mt6797_mac_pre_channel_switch() for when it finds one.
+  */
+ static void mt6797_mac_note_channel(struct mt6797_mac *mac, int ret)
+ {
+@@ -1350,8 +1354,7 @@
+ 		   def->center_freq1 == channel->center_freq - 10))) &&
+ 		!def->center_freq2 &&
+ 		!(channel->flags & (IEEE80211_CHAN_DISABLED |
+-			IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_NO_20MHZ |
+-			IEEE80211_CHAN_RADAR));
++				    IEEE80211_CHAN_NO_20MHZ));
+ 	/* Diagnostic only: name the first rejected operating channel
+ 	 * so a refused join can be attributed offline.
+ 	 */
+@@ -2397,6 +2400,22 @@
+ 	return -EOPNOTSUPP;
+ }
+ 
++/* The access point announced a move to another channel, for example because it
++ * detected radar. The firmware holds the join's channel until the join ends,
++ * so it can't follow. Refusing makes mac80211 disconnect at once, and without
++ * a deauthentication frame when the announcement forbids transmitting. The
++ * supplicant then scans and joins the access point where it went.
++ */
++static int mt6797_mac_pre_channel_switch(struct ieee80211_hw *hw,
++					 struct ieee80211_vif *vif,
++					 struct ieee80211_channel_switch *ch_switch)
++{
++	dev_info(wiphy_dev(hw->wiphy),
++		 "the access point changes its channel: disconnecting (count=%u quiet=%u)\n",
++		 ch_switch->count, ch_switch->block_tx);
++	return -EOPNOTSUPP;
++}
++
+ static const struct ieee80211_ops mt6797_mac_ops = {
+ 	.tx = mt6797_mac_tx,
+ 	.conf_tx = mt6797_mac_conf_tx,
+@@ -2419,6 +2438,7 @@
+ 	.add_chanctx = ieee80211_emulate_add_chanctx,
+ 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
+ 	.change_chanctx = ieee80211_emulate_change_chanctx,
++	.pre_channel_switch = mt6797_mac_pre_channel_switch,
+ };
+ 
+ static int mt6797_mac_load_record(struct mt6797_mac *mac,
