@@ -1087,3 +1087,4 @@ v7.3.8/1074-usb-mtu3-disconnect-and-reconnect-an-active-link-on-suspend.patch
 v7.3.8/1075-net-wwan-mt6797-ccci-keep-latest-status-URCs-while-the-at-port-is-closed.patch
 v7.3.8/1076-phy-mediatek-mt6797-tphy-optionally-keep-the-left-port-muxed-to-UART.patch
 v7.3.8/1077-net-wwan-mt6797-ccci-restart-AP-CLDMA-after-system-resume.patch
+v7.3.8/1078-soc-mediatek-mt6797-share-INFRACFG-with-CONSYS.patch

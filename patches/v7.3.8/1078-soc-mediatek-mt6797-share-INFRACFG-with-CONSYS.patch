@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ozero <139508+ozero@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:40:00 +0900
+Subject: [PATCH] soc: mediatek: mt6797-md1: share INFRACFG with CONSYS
+
+The modem owner claims all of INFRACFG, 0x10001000 to 0x10001fff, when it
+starts the modem. CONSYS, which runs Wi-Fi, Bluetooth, FM and GNSS, claims
+three words in that block, so its probe fails:
+
+  mt6797-consys 10001340.consys: error -EBUSY: can't request region for
+  resource [mem 0x10001340-0x10001343]
+
+If CONSYS came first, the modem owner would fail in the same way.
+
+INFRACFG is a syscon that several drivers use. Map it without a claim, as
+the remap observer does. The two drivers write different words, except
+that the CONN power domain changes other bits of the bus protection word
+0x220 through the syscon regmap. Release the MD1 bits through that regmap
+too, so that neither update can undo the other.
+
+Signed-off-by: ozero <139508+ozero@users.noreply.github.com>
+---
+ drivers/soc/mediatek/mt6797-md1-cold-owner.c |   26 +++++++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 5 deletions(-)
+
+--- a/drivers/soc/mediatek/mt6797-md1-cold-owner.c
++++ b/drivers/soc/mediatek/mt6797-md1-cold-owner.c
+@@ -238,6 +238,8 @@
+ 	void __iomem *base[MT6797_MD1_RES_COUNT];
+ 	struct regmap *pmic;
+ 	struct regmap *spm;
++	/* For the shared INFRACFG words that other drivers change too. */
++	struct regmap *infra;
+ 	struct mt6797_md1_pmic_snapshot pmic_snapshot;
+ 	struct mt6797_md1_clkbuf_snapshot clkbuf_snapshot;
+ 	enum mt6797_md1_cold_owner_pll_stage pll_stage;
+@@ -597,6 +599,16 @@
+ 	if (res->start != expected->start || resource_size(res) != expected->size)
+ 		return dev_err_probe(&pdev->dev, -EINVAL, "invalid %s resource\n",
+ 				     expected->name);
++	/*
++	 * INFRACFG is a syscon that the clocks, the power domains and CONSYS
++	 * use as well: CONSYS claims its own words at 0x340, 0x350 and 0xf00.
++	 * Map the block without claiming it, or Wi-Fi can't probe after this
++	 * driver, and this driver can't after Wi-Fi.
++	 */
++	if (id == MT6797_MD1_RES_INFRA) {
++		*base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++		return *base ? 0 : -ENOMEM;
++	}
+ 	*base = devm_ioremap_resource(&pdev->dev, res);
+ 	return IS_ERR(*base) ? PTR_ERR(*base) : 0;
+ }
+@@ -1419,7 +1431,6 @@
+ {
+ 	struct mt6797_md1_cold_owner_backend *backend = context;
+ 	unsigned int pwr_con, poweron_config, status, status_2nd;
+-	u32 value;
+ 	int ret;
+ 
+ 	ret = mt6797_md1_cold_clear_smem(backend);
+@@ -1503,10 +1514,11 @@
+ 				 MT6797_MD1_SPM_MD_SRAM_PDN, 0);
+ 	if (ret)
+ 		return ret;
+-	value = readl(backend->base[MT6797_MD1_RES_INFRA] +
+-		      MT6797_MD1_INFRA_PROTECT_EN);
+-	writel(value & ~MT6797_MD1_INFRA_MD1_PROT_MASK,
+-	       backend->base[MT6797_MD1_RES_INFRA] + MT6797_MD1_INFRA_PROTECT_EN);
++	/* The CONN power domain changes its own bits of this word: take the lock. */
++	ret = regmap_update_bits(backend->infra, MT6797_MD1_INFRA_PROTECT_EN,
++				 MT6797_MD1_INFRA_MD1_PROT_MASK, 0);
++	if (ret)
++		return ret;
+ 	ret = mt6797_md1_cold_wait_bus_protect(backend, false);
+ 	if (ret)
+ 		return ret;
+@@ -2327,6 +2339,10 @@
+ 	if (IS_ERR(backend->spm))
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(backend->spm),
+ 			"SPM syscon regmap unavailable\n");
++	backend->infra = syscon_regmap_lookup_by_compatible("mediatek,mt6797-infracfg");
++	if (IS_ERR(backend->infra))
++		return dev_err_probe(&pdev->dev, PTR_ERR(backend->infra),
++			"INFRACFG syscon regmap unavailable\n");
+ 	INIT_WORK(&backend->passive_observe_work,
+ 		  mt6797_md1_cold_passive_observe_work);
+ 	ret = devm_add_action_or_reset(&pdev->dev,
