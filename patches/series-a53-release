@@ -1077,3 +1077,5 @@ v7.3.8/1077-net-wwan-mt6797-ccci-restart-AP-CLDMA-after-system-resume.patch
 v7.3.8/1078-soc-mediatek-mt6797-share-INFRACFG-with-CONSYS.patch
 v7.3.8/1079-phy-mediatek-mt6797-tphy-switch-the-left-port-to-UART-at-run-time.patch
 v7.3.8/1080-wifi-mt6797-join-access-points-on-radar-channels.patch
+v7.3.8/1081-wifi-mt6797-renew-the-group-key-on-a-running-link.patch
+v7.3.8/1082-wifi-mt6797-send-at-once-on-a-quiet-link.patch

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ozero <139508+ozero@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 03:40:00 +0900
+Subject: [PATCH] wifi: mt6797: send at once on a quiet link
+
+After a second without unicast frames the worker schedules its next pass
+up to a second ahead. A frame to send then called
+schedule_delayed_work(), which does nothing while a pass is scheduled,
+so the frame waited for that pass. Bring the pass forward when it is
+further away than the 20 ms idle poll; a busy link keeps its timing.
+
+On a Gemini PDA, the reply to a ping sent after two idle seconds took
+about 955 ms before (median of six) and 5 ms now.
+
+Signed-off-by: ozero <139508+ozero@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/drivers/net/wireless/mediatek/mt6797/join.c
++++ b/drivers/net/wireless/mediatek/mt6797/join.c
+@@ -3096,6 +3096,7 @@
+ 			      mac->data_slots.count, mac->join_credit_pending,
+ 			      mac->join_page_debt, mac->join_data_page_debt);
+ 	pass_delay = msecs_to_jiffies(delay_ms);
++	mac->join_pump_long = delay_ms > MT6797_JOIN_PUMP_IDLE_MS;
+ 	if (mac->join_running)
+ 		schedule_delayed_work(&mac->join_work, pass_delay);
+ 	spin_unlock_irqrestore(&mac->join_queue.lock, flags);
+--- a/drivers/net/wireless/mediatek/mt6797/mac-priv.h
++++ b/drivers/net/wireless/mediatek/mt6797/mac-priv.h
+@@ -535,6 +535,7 @@
+ 		u8 join_deauth_status, join_lifetimes;
+ 		unsigned int join_pump_zero_runs;
+ 		u64 join_pump_active_ns;
++		bool join_pump_long;	/* next pass more than the idle poll away; queue lock */
+ 		atomic_t irq_masked;
+ 		/* 802.11 power save: whether the last send failed or is in progress,
+ 		 * and the profile last sent this lifetime.
+--- a/drivers/net/wireless/mediatek/mt6797/main.c
++++ b/drivers/net/wireless/mediatek/mt6797/main.c
+@@ -2404,6 +2404,20 @@
+ 	return true;
+ }
+ 
++/* Queue lock held, a frame just queued. schedule_delayed_work() leaves a pass
++ * that is already scheduled where it is, and on a quiet link that is up to a
++ * second away: bring it forward. The short delays of a busy link stay.
++ */
++static void mt6797_mac_tx_kick(struct mt6797_mac *mac)
++{
++	if (mac->join_pump_long) {
++		mac->join_pump_long = false;
++		mod_delayed_work(system_wq, &mac->join_work, 0);
++	} else {
++		schedule_delayed_work(&mac->join_work, 0);
++	}
++}
++
+ static void mt6797_mac_tx(struct ieee80211_hw *hw,
+ 			  struct ieee80211_tx_control *control, struct sk_buff *skb)
+ {
+@@ -2447,7 +2461,7 @@
+ 			mac->join_eapol_tx++;
+ 			mac->join_queue_bytes += skb->len;
+ 			__skb_queue_tail(&mac->join_queue, skb);
+-			schedule_delayed_work(&mac->join_work, 0);
++			mt6797_mac_tx_kick(mac);
+ 			accepted = true;
+ 		}
+ 		spin_unlock_irqrestore(&mac->join_queue.lock, flags);
+@@ -2487,7 +2501,7 @@
+ 			}
+ 			mac->join_queue_bytes += skb->len;
+ 			__skb_queue_tail(&mac->join_queue, skb);
+-			schedule_delayed_work(&mac->join_work, 0);
++			mt6797_mac_tx_kick(mac);
+ 			accepted = true;
+ 			/* Nearly full: stop mac80211's queues before a frame
+ 			 * arrives to be freed unsent; the worker wakes them once
+@@ -2529,7 +2543,7 @@
+ 			mt6797_join_attempt_note(mac, subtype);
+ 			mac->join_queue_bytes += skb->len;
+ 			__skb_queue_tail(&mac->join_queue, skb);
+-			schedule_delayed_work(&mac->join_work, 0);
++			mt6797_mac_tx_kick(mac);
+ 			accepted = true;
+ 		}
+ 		spin_unlock_irqrestore(&mac->join_queue.lock, flags);
