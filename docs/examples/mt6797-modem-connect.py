@@ -212,6 +212,18 @@ def connect(args: argparse.Namespace) -> int:
         at.require(f"AT+ERAT={args.erat}")
         at.require("AT+EGTYPE=0")
         at.require("AT+CFUN=1", 20)
+        sim_deadline = time.monotonic() + 15.0
+        while time.monotonic() < sim_deadline:
+            ok, cpin = at.command("AT+CPIN?", 5)
+            if ok and "+CPIN: READY" in cpin:
+                break
+            if "+CPIN:" in cpin and "READY" not in cpin:
+                raise ATError(f"SIM is not ready: {cpin.strip()[-120:]}")
+            if "SIM not inserted" in cpin:
+                raise ATError("no SIM card detected")
+            time.sleep(1)
+        else:
+            raise ATError("SIM did not become READY within 15s")
         time.sleep(2)
         at.require("AT+EGTYPE=4")
 
@@ -256,8 +268,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--apn", required=True)
-    parser.add_argument("--auth", type=int, choices=(0, 1, 2, 3), default=0,
-                        help="AT+CGAUTH auth: 0 none, 1 PAP, 2 CHAP, 3 PAP/CHAP")
+    parser.add_argument("--auth", type=int, choices=(0, 1, 2), default=0,
+                        help="AT+CGAUTH auth: 0 none, 1 PAP, 2 CHAP")
     parser.add_argument("--user", default="")
     parser.add_argument("--pass", dest="password", default="")
     parser.add_argument("--at-port", default="/dev/wwan0at0")

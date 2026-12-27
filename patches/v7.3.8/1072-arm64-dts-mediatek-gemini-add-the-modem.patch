@@ -157,7 +157,7 @@ index 8302b03cf..916fa3f92 100644
  };
  
  &cpu0 {
-@@ -361,6 +482,27 @@ mt6351_vio18_reg: ldo-vio18 {
+@@ -361,6 +482,26 @@ mt6351_vio18_reg: ldo-vio18 {
  };
  
  &pio {
@@ -170,7 +170,6 @@ index 8302b03cf..916fa3f92 100644
 +			bias-disable;
 +			input-enable;
 +			input-schmitt-enable;
-+			output-enable;
 +		};
 +
 +		pins-data {
