@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ozero <139508+ozero@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:30:00 +0900
+Subject: [PATCH] phy: mediatek: mt6797-tphy: switch the left port to UART at run
+ time
+
+The Gemini PDA's left USB-C port carries UART0 only when the kernel was
+started with mt6797_uart_mux=1, which gives up USB for the whole run. So
+a boot image made for daily use has no serial console when it stays in
+its rescue shell, and the screen and keyboard are the only way in.
+
+Let the parameter be written at run time too. Writing 1 applies the same
+switch at once while the left port's PHY is set up, and later PHY setups
+keep it. A mutex keeps the write apart from the PHY's setup and exit, so
+the registers are only touched with their clocks on. Without the
+parameter the port stays with USB, as before.
+
+Signed-off-by: ozero <139508+ozero@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -12,6 +12,7 @@
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -367,14 +368,45 @@ struct mtk_tphy {
+ };
+ 
+ /*
+- * Test-only MT6797 Gemini switch: the left USB-C port shares its D+/D- pair
+- * between USB2 and UART0.  mtk-tphy's normal init selects USB (clearing the
+- * UART bits), which hides ttyS0 after LK.  With mt6797_uart_mux=1 keep the
+- * UART route after PHY setup so a serial console stays usable (and USB gadget
+- * stays unconnected until a USB-mode kernel is booted).
++ * MT6797 Gemini switch: the left USB-C port shares its D+/D- pair between USB2
++ * and UART0.  mtk-tphy's normal init selects USB (clearing the UART bits),
++ * which hides ttyS0 after LK.  With mt6797_uart_mux=1 the port carries UART0
++ * instead: on the command line from the PHY setup on, or written at run time
++ * from then on.  The USB gadget is unreachable meanwhile.  Writing 0 takes
++ * effect at the next PHY setup.
+  */
+ static bool mt6797_tphy_uart_mux;
+-core_param(mt6797_uart_mux, mt6797_tphy_uart_mux, bool, 0444);
++/* The left port's U2 PHY while it is set up, so its clocks are on. */
++static struct mtk_phy_instance *mt6797_tphy_left_port;
++static DEFINE_MUTEX(mt6797_tphy_uart_lock);
++
++static void mt6797_tphy_switch_to_uart(struct mtk_tphy *tphy,
++				       struct mtk_phy_instance *instance);
++
++static int mt6797_tphy_uart_mux_set(const char *val,
++				    const struct kernel_param *kp)
++{
++	struct mtk_phy_instance *instance;
++	int ret;
++
++	mutex_lock(&mt6797_tphy_uart_lock);
++	ret = param_set_bool(val, kp);
++	instance = mt6797_tphy_left_port;
++	if (!ret && instance)
++		mt6797_tphy_switch_to_uart(dev_get_drvdata(instance->phy->dev.parent),
++					   instance);
++	mutex_unlock(&mt6797_tphy_uart_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops mt6797_tphy_uart_mux_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = mt6797_tphy_uart_mux_set,
++	.get = param_get_bool,
++};
++
++__core_param_cb(mt6797_uart_mux, &mt6797_tphy_uart_mux_ops,
++		&mt6797_tphy_uart_mux, 0644);
+ 
+ #if IS_ENABLED(CONFIG_DEBUG_FS)
+ 
+@@ -1447,7 +1479,11 @@ static int mtk_phy_init(struct phy *phy)
+ 	case PHY_TYPE_USB2:
+ 		u2_phy_instance_init(tphy, instance);
+ 		u2_phy_props_set(tphy, instance);
++		mutex_lock(&mt6797_tphy_uart_lock);
++		if (tphy->uart_mux_reg && instance->index == 0)
++			mt6797_tphy_left_port = instance;
+ 		mt6797_tphy_switch_to_uart(tphy, instance);
++		mutex_unlock(&mt6797_tphy_uart_lock);
+ 		break;
+ 	case PHY_TYPE_USB3:
+ 		u3_phy_instance_init(tphy, instance);
+@@ -1478,7 +1514,9 @@ static int mtk_phy_power_on(struct phy *
+ 	if (instance->type == PHY_TYPE_USB2) {
+ 		u2_phy_instance_power_on(tphy, instance);
+ 		hs_slew_rate_calibrate(tphy, instance);
++		mutex_lock(&mt6797_tphy_uart_lock);
+ 		mt6797_tphy_switch_to_uart(tphy, instance);
++		mutex_unlock(&mt6797_tphy_uart_lock);
+ 	} else if (instance->type == PHY_TYPE_PCIE) {
+ 		pcie_phy_instance_power_on(tphy, instance);
+ 	}
+@@ -1504,8 +1542,13 @@ static int mtk_phy_exit(struct phy *phy)
+ 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
+ 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
+ 
+-	if (instance->type == PHY_TYPE_USB2)
++	if (instance->type == PHY_TYPE_USB2) {
++		mutex_lock(&mt6797_tphy_uart_lock);
++		if (mt6797_tphy_left_port == instance)
++			mt6797_tphy_left_port = NULL;
++		mutex_unlock(&mt6797_tphy_uart_lock);
+ 		u2_phy_instance_exit(tphy, instance);
++	}
+ 
+ 	clk_bulk_disable_unprepare(TPHY_CLKS_CNT, instance->clks);
+ 	return 0;
+@@ -1673,7 +1716,7 @@ static int mtk_tphy_probe(struct platfor
+ 			return PTR_ERR(tphy->sif_base);
+ 		}
+ 	}
+-	if (mt6797_tphy_uart_mux && sif_res && sif_res->start == 0x11290000) {
++	if (sif_res && sif_res->start == 0x11290000) {
+ 		/* MT6797 Gemini left-port USB/UART pad mux (GPIO MISC). */
+ 		tphy->uart_mux_reg = devm_ioremap(dev, 0x10005600, 4);
+ 		if (!tphy->uart_mux_reg)
