@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ozero <139508+ozero@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:45:00 +0900
+Subject: [PATCH] soc: mediatek: mt6797: keep the modem's transmit supply on
+
+4G often received well but sent next to nothing: about 2 KB/s, or no
+large packet at all. The modem asked for VPA, the supply of its transmit
+amplifier (BUCK_VPA_EN set), but the MT6351 kept turning it off
+(DA_QI_VPA_EN dropped out).
+
+BUCK_VPA_EN_OC_SDN_SEL decides what the PMIC does with VPA on an
+over-current flag. The vendor kernel sets it at boot; here it stayed
+clear. Set it with the modem's other supply settings, before the modem
+starts.
+
+Setting the bit on a stuck connection, with nothing else changed, brought
+14 of 14 large pings back after 0 of 14. With this patch, on a Gemini PDA
+after a power-off and three reconnects, VPA stayed on and sending ran at
+100 to 230 KB/s on cells at -93 to -100 dBm. One cell at -110 dBm still
+gave only 4 to 8 KB/s, with VPA on: a weak signal, not this fault.
+
+BUCK_VPA_OC_STATUS read 1 throughout before, and 0 since. What raised it
+is not known.
+
+Signed-off-by: ozero <139508+ozero@users.noreply.github.com>
+---
+--- a/include/linux/mfd/mt6351/registers.h
++++ b/include/linux/mfd/mt6351/registers.h
+@@ -24,6 +24,7 @@
+ #define MT6351_INT_STATUS2		0x02e4
+ #define MT6351_INT_STATUS3		0x02e6
+ 
++#define MT6351_BUCK_OC_CON2		0x0422
+ #define MT6351_BUCK_VCORE_CON0		0x0600
+ #define MT6351_BUCK_VCORE_CON2		0x0604
+ #define MT6351_BUCK_VCORE_CON4		0x0608
+--- a/include/linux/soc/mediatek/mt6797-md1-prerelease.h
++++ b/include/linux/soc/mediatek/mt6797-md1-prerelease.h
+@@ -20,7 +20,8 @@
+  * its selector. This makes restoration independent of a future value change.
+  */
+ #define MT6797_MD1_PMIC_FIELDS_PER_RAIL	4
+-#define MT6797_MD1_PMIC_FIELD_COUNT		(3 * MT6797_MD1_PMIC_FIELDS_PER_RAIL)
++/* The three rails, and the over-current choice of the transmitter's VPA. */
++#define MT6797_MD1_PMIC_FIELD_COUNT		(3 * MT6797_MD1_PMIC_FIELDS_PER_RAIL + 1)
+ 
+ struct mt6797_md1_pmic_snapshot {
+ 	u16 value[MT6797_MD1_PMIC_FIELD_COUNT];
+--- a/drivers/soc/mediatek/mt6797-md1-prepower.c
++++ b/drivers/soc/mediatek/mt6797-md1-prepower.c
+@@ -58,6 +58,7 @@
+ 	MT6797_MD1_VSRAM_MD_ENABLE,
+ 	MT6797_MD1_VSRAM_MD_SELECTOR,
+ 	MT6797_MD1_VSRAM_MD_SLEEP_ENABLE,
++	MT6797_MD1_VPA_OC_SHUTDOWN,
+ };
+ 
+ struct mt6797_md1_pmic_field {
+@@ -107,9 +108,21 @@
+ 	[MT6797_MD1_VSRAM_MD_SLEEP_ENABLE] = {
+ 		MT6351_BUCK_VSRAM_MD_CON9, BIT(8), BIT(8), true,
+ 	},
++	/*
++	 * BUCK_VPA_EN_OC_SDN_SEL, from the vendor's PMIC_INIT_SETTING_V1().
++	 * The modem switches VPA, the supply of its transmit amplifier, by
++	 * itself. With this bit clear the PMIC turns VPA off behind its back
++	 * and nearly nothing sent reaches the base station.
++	 */
++	[MT6797_MD1_VPA_OC_SHUTDOWN] = {
++		MT6351_BUCK_OC_CON2, BIT(7), BIT(7), true,
++	},
+ };
+ 
++static_assert(ARRAY_SIZE(mt6797_md1_pmic_fields) == MT6797_MD1_PMIC_FIELD_COUNT);
++
+ static const unsigned int mt6797_md1_pmic_vendor_order[] = {
++	MT6797_MD1_VPA_OC_SHUTDOWN,
+ 	MT6797_MD1_VSRAM_MD_ENABLE,
+ 	MT6797_MD1_VSRAM_MD_SLEEP_ENABLE,
+ 	MT6797_MD1_VMD1_ENABLE,
